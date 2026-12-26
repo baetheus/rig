@@ -150,7 +150,7 @@ impl Session {
         };
 
         let mut results = Vec::new();
-        for (call, parsed) in calls.iter().zip(parsed) {
+        for (index, (call, parsed)) in calls.iter().zip(parsed).enumerate() {
             let out = parsed.and_then(|(parsed, allowed)| {
                 if allowed {
                     parsed.run(&mut env)
@@ -161,8 +161,21 @@ impl Session {
                 }
             });
             let (out, done) = out.unwrap_or_else(|e| {
-                ui::error(&format!("tool failed: {e:#}"));
-                (format!("error: {e:#}"), false)
+                let field = |value: Option<&Value>| match value {
+                    Some(Value::String(s)) => format!("{s:?}"),
+                    Some(value) => value.to_string(),
+                    None => "<missing>".into(),
+                };
+                let detail = format!(
+                    "{e:#}\n  call {}/{}; id: {}; name: {}\n  raw arguments: {}",
+                    index + 1,
+                    calls.len(),
+                    field(call.get("id")),
+                    field(call.pointer("/function/name")),
+                    field(call.pointer("/function/arguments")),
+                );
+                ui::error(&format!("tool failed: {detail}"));
+                (format!("error: {detail}"), false)
             });
             if done {
                 return Outcome::Done;
@@ -270,5 +283,34 @@ mod tests {
             .send("p", &mut user, |_, _| Ok(replies.next().unwrap()))
             .unwrap();
         assert!(root.join("x").exists());
+    }
+
+    #[test]
+    fn tool_errors_include_call_context() {
+        let (_tmp, root) = project(&[]);
+        let mut session = Session::new(Config::default(), root);
+        let msg = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "broken-call",
+                "function": {"name": "read", "arguments": r#"{"path":"unterminated}"#}
+            }]
+        });
+        let mut user = Script { choices: vec![] };
+        let Outcome::Continue(results) = session.answer(&msg, &mut user) else {
+            panic!("malformed tool call ended the session");
+        };
+        let out = results[0]["content"].as_str().unwrap();
+        assert!(out.starts_with("error: "), "{out}");
+        for expected in [
+            "call 1/1",
+            r#"id: "broken-call""#,
+            r#"name: "read""#,
+            "raw arguments:",
+            r#"{\"path\":\"unterminated}"#,
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in {out}");
+        }
     }
 }
