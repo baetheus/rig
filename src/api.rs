@@ -115,7 +115,11 @@ impl Api {
             // The key stays out of terminals and logs.
             headers.push(("authorization", b"Bearer [redacted]"));
         }
-        ui::http(&format!("> POST {url}"), &headers, &serde_json::to_vec(body)?);
+        ui::http(
+            &format!("> POST {url}"),
+            &headers,
+            &serde_json::to_vec(body)?,
+        );
         Ok(())
     }
 

@@ -399,9 +399,8 @@ mod tests {
             base_url: Some("b".into()),
             api_key: Some("c".into()),
         };
-        let vars = |name: &'static str| {
-            Gateway::from_vars(move |n| (n == name).then(|| "v".to_string()))
-        };
+        let vars =
+            |name: &'static str| Gateway::from_vars(move |n| (n == name).then(|| "v".to_string()));
         let flags = Gateway {
             model: Some("m".into()),
             ..Gateway::default()
@@ -490,7 +489,11 @@ mod tests {
             assert!(readme.contains(&format!("`{pattern}`")), "{pattern}");
         }
         for tool in TOOLS {
-            assert!(readme.contains(&format!("| `{}` |", tool.name)), "{}", tool.name);
+            assert!(
+                readme.contains(&format!("| `{}` |", tool.name)),
+                "{}",
+                tool.name
+            );
         }
     }
 

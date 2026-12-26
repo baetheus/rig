@@ -16,9 +16,8 @@ fn is_localhost(host: &str) -> bool {
 
 /// Whether a URL points at this machine.
 pub fn is_loopback(url: &str) -> bool {
-    host(url).is_some_and(|h| {
-        is_localhost(&h) || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-    })
+    host(url)
+        .is_some_and(|h| is_localhost(&h) || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 fn local_v4(ip: Ipv4Addr) -> bool {
@@ -84,7 +83,11 @@ mod tests {
         ] {
             assert!(is_local(url), "{url}");
         }
-        for url in ["https://example.com", "http://8.8.8.8", "http://[2001:db8::1]"] {
+        for url in [
+            "https://example.com",
+            "http://8.8.8.8",
+            "http://[2001:db8::1]",
+        ] {
             assert!(!is_local(url), "{url}");
         }
         assert!(is_loopback("http://LOCALHOST:11434/v1"));

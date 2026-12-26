@@ -733,7 +733,11 @@ mod tests {
 
     #[test]
     fn config_files_cannot_be_shown() {
-        let (_tmp, root) = project(&[("open", "x\n"), ("real.toml", "x\n"), ("sub/my.toml", "x\n")]);
+        let (_tmp, root) = project(&[
+            ("open", "x\n"),
+            ("real.toml", "x\n"),
+            ("sub/my.toml", "x\n"),
+        ]);
         std::os::unix::fs::symlink("real.toml", root.join(".rig.toml")).unwrap();
         std::os::unix::fs::symlink("sub/my.toml", root.join("link")).unwrap();
         fs::hard_link(root.join("sub/my.toml"), root.join("hard")).unwrap();
