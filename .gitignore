@@ -1,4 +1,4 @@
 /.direnv
 /target
 /.patches
-.rig.toml
+.env

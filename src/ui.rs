@@ -1,3 +1,6 @@
+//! Everything shown to the user, and everything asked of them.
+
+use crate::config::Config;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -11,11 +14,20 @@ use std::{
 pub fn clean(s: &str) -> String {
     let hidden = |c: char| {
         (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
     };
     s.replace("\r\n", "\n")
         .chars()
-        .map(|c| if hidden(c) { c.escape_unicode().to_string() } else { c.to_string() })
+        .map(|c| {
+            if hidden(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
         .collect()
 }
 
@@ -38,17 +50,72 @@ pub fn choice(prompt: &str) -> String {
     read_answer(prompt).unwrap_or_default().to_lowercase()
 }
 
+/// What the user wants done with a proposed patch.
+pub enum Choice {
+    Apply,
+    Save,
+    Reject(String),
+    /// Write the patch to stdout and finish, as in unattended mode.
+    Print,
+}
+
+/// Show a patch and ask what to do with it.
+pub fn choose(patch: &str) -> Choice {
+    eprintln!("\n{}", clean(patch));
+    // With no one to ask, write nothing.
+    let Some(answer) = read_answer("Apply? [y]es / [s]ave patchfile only / [N]o: ") else {
+        return Choice::Reject("no one was available to confirm it".into());
+    };
+    match answer.to_lowercase().as_str() {
+        "y" => Choice::Apply,
+        "s" => Choice::Save,
+        _ => {
+            Choice::Reject(read_answer("Message to the assistant (optional): ").unwrap_or_default())
+        }
+    }
+}
+
+/// Whoever answers the prompts of a session. Tests script the answers.
+pub trait User {
+    fn choice(&mut self, prompt: &str) -> String {
+        choice(prompt)
+    }
+    fn ask(&mut self, questions: &[String]) -> Vec<String> {
+        ask(questions)
+    }
+    fn choose(&mut self, patch: &str) -> Choice {
+        choose(patch)
+    }
+}
+
+pub struct Terminal;
+
+impl User for Terminal {}
+
 /// Print what a run starts with.
-pub fn start(base_url: &str, model: &str, unattended: bool, system: &str, prompt: &str) {
-    let mode = if unattended { "unattended" } else { "interactive" };
+pub fn start(config: &Config, system: &str, prompt: &str) {
+    let mode = if config.mode.unattended {
+        "unattended"
+    } else {
+        "interactive"
+    };
+    let file = config.file.as_ref().map(|path| path.display().to_string());
+    let hidden = config.extra_hidden.join(", ");
     for (name, value) in [
-        ("Base URL", base_url),
-        ("Model", model),
-        ("Mode", mode),
-        ("System Prompt", system),
-        ("Prompt", prompt),
+        ("Base URL", Some(config.base_url.as_str())),
+        ("Model", Some(config.model.as_str())),
+        ("Mode", Some(mode)),
+        ("Config", file.as_deref()),
+        (
+            "Added Hidden Files",
+            (!hidden.is_empty()).then_some(hidden.as_str()),
+        ),
+        ("System Prompt", Some(system)),
+        ("Prompt", Some(prompt)),
     ] {
-        eprintln!("{name}: {}", clean(value));
+        if let Some(value) = value {
+            eprintln!("{name}: {}", clean(value));
+        }
     }
 }
 
@@ -94,7 +161,11 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
     }
     let total = questions.len();
     let line = |n: usize| format!("{}. {}", n + 1, clean(&questions[n]).replace('\n', " "));
-    let what = if total == 1 { "question has" } else { "questions have" };
+    let what = if total == 1 {
+        "question has"
+    } else {
+        "questions have"
+    };
     eprintln!("\n{total} {what} been asked:");
     let mut answers = vec![String::new(); total];
     let mut todo: Vec<usize> = (0..total).collect();
@@ -108,7 +179,8 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
             eprintln!("  {}\n     {}", line(n), clean(answer));
         }
         loop {
-            let choice = read("Enter to submit, or a number to change an answer: ").unwrap_or_default();
+            let choice =
+                read("Enter to submit, or a number to change an answer: ").unwrap_or_default();
             if choice.is_empty() {
                 break 'answering;
             }
@@ -121,7 +193,16 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
             }
         }
     }
-    answers.into_iter().map(|a| if a.is_empty() { "(no answer)".into() } else { a }).collect()
+    answers
+        .into_iter()
+        .map(|a| {
+            if a.is_empty() {
+                "(no answer)".into()
+            } else {
+                a
+            }
+        })
+        .collect()
 }
 
 /// Print the line that starts each response from the model.
@@ -133,7 +214,8 @@ pub fn metadata(usage: &Value, round: usize, elapsed: Duration) {
 fn header(now: DateTime<Utc>, usage: &Value, round: usize, elapsed: Duration) -> String {
     let tokens = match usage["prompt_tokens"].as_u64() {
         Some(input) => {
-            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
+            let cached = usage["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
                 .or(usage["prompt_cache_hit_tokens"].as_u64())
                 .unwrap_or(0);
             let output = usage["completion_tokens"].as_u64().unwrap_or(0);
@@ -146,6 +228,10 @@ fn header(now: DateTime<Utc>, usage: &Value, round: usize, elapsed: Duration) ->
         now.format("%Y-%m-%d %H:%M:%S"),
         elapsed.as_secs_f64(),
     )
+}
+
+pub fn warning(message: &str) {
+    eprintln!("warning: {}", clean(message));
 }
 
 pub fn error(message: &str) {
@@ -161,7 +247,9 @@ pub fn response(text: &str) {
 
 pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
     let json: Value = serde_json::from_str(body).unwrap_or_default();
-    let detail = json["error"]["message"].as_str().or(json["error"].as_str())
+    let detail = json["error"]["message"]
+        .as_str()
+        .or(json["error"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| body.trim().chars().take(max_chars).collect());
     let hint = match code {
@@ -174,33 +262,6 @@ pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
     format!("HTTP {code}: {detail}{hint}")
 }
 
-/// One line per call. {:?} escapes newlines and control characters, so
-/// arguments can't forge extra lines in an approval prompt.
-pub fn summary(tool: &str, args: &Value) -> String {
-    let get = |k: &str| args[k].as_str().unwrap_or(".");
-    let num = |k: &str| args[k].as_u64();
-    let detail = match tool {
-        "search" => {
-            let mut s = format!("{:?} in {:?}", get("pattern"), get("path"));
-            if let Some(n) = num("before") { s += &format!(" -B{n}"); }
-            if let Some(n) = num("after") { s += &format!(" -A{n}"); }
-            s
-        }
-        "read" => {
-            let mut s = format!("{:?}", get("path"));
-            if num("start").is_some() || num("end").is_some() {
-                let end = num("end").map_or("end".into(), |n| n.to_string());
-                s += &format!(" lines {}-{end}", num("start").unwrap_or(1));
-            }
-            s
-        }
-        "list_tree" => format!("{:?}", get("path")),
-        "get_url" => format!("{:?}", get("url")),
-        _ => String::new(),
-    };
-    format!("{tool} {detail}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +272,10 @@ mod tests {
         let mut input = ["one", "", "9", "2", "two", ""].into_iter();
         let out = ask_with(&questions, |_| input.next().map(str::to_string));
         assert_eq!(out, ["one", "two"]);
-        assert_eq!(ask_with(&questions, |_| None), ["(no answer)", "(no answer)"]);
+        assert_eq!(
+            ask_with(&questions, |_| None),
+            ["(no answer)", "(no answer)"]
+        );
     }
 
     #[test]

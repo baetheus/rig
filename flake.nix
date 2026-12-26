@@ -4,12 +4,13 @@
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
 
-    nixpkgs-stable.url = "github:nixos/nixpkgs/release-26.11";
-    nixpkgs-unstable.url = "github:nixos/nixpkgs/nixpkgs-unstable";
-    nixpkgs.follows = "nixpkgs-stable";
+    nixpkgs.url = "github:nixos/nixpkgs/release-26.11";
 
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
+
+    advisory-db.url = "github:rustsec/advisory-db";
+    advisory-db.flake = false;
   };
 
   outputs =
@@ -25,7 +26,6 @@
       perSystem =
         { pkgs, self', ... }:
         let
-          mkScript = pkgs.writeShellScriptBin;
           rustPkgs = pkgs.extend inputs.rust-overlay.overlays.default;
           rustToolchain = rustPkgs.pkgs.pkgsBuildHost.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
@@ -33,25 +33,26 @@
             rustc = rustToolchain;
           };
           manifest = (pkgs.lib.importTOML ./Cargo.toml).package;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./README.md # included by a test
+            ];
+          };
         in
         {
           packages.rig = rustPlatform.buildRustPackage {
             pname = manifest.name;
             inherit (manifest) version;
-
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./src
-                ./README.md # included by a test
-              ];
-            };
+            inherit src;
             cargoLock.lockFile = ./Cargo.lock;
 
             meta = {
-              description = "A minimal AI coding harness";
+              inherit (manifest) description;
+              license = pkgs.lib.licenses.mit;
               mainProgram = "rig";
             };
           };
@@ -63,14 +64,41 @@
             meta.description = self'.packages.rig.meta.description;
           };
 
+          checks = {
+            # Building the package runs cargo test.
+            test = self'.packages.rig;
+
+            clippy = self'.packages.rig.overrideAttrs {
+              pname = "${manifest.name}-clippy";
+              buildPhase = "cargo clippy --offline --all-targets -- -D warnings";
+              installPhase = "touch $out";
+              doCheck = false;
+            };
+
+            fmt = pkgs.runCommand "${manifest.name}-fmt" { nativeBuildInputs = [ rustToolchain ]; } ''
+              rustfmt --check --edition 2021 ${src}/src/main.rs
+              touch $out
+            '';
+
+            audit = pkgs.runCommand "${manifest.name}-audit" { nativeBuildInputs = [ pkgs.cargo-audit ]; } ''
+              HOME=$TMPDIR cargo-audit audit --no-fetch --ignore yanked \
+                --db ${inputs.advisory-db} --file ${src}/Cargo.lock
+              touch $out
+            '';
+          };
+
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               rustToolchain
               nil
-
-              (mkScript "build" ''cargo build "$@"'')
-              (mkScript "run" ''cargo run "$@"'')
             ];
+            shellHook = ''
+              if [ -f .env ]; then
+                set -a
+                . ./.env
+                set +a
+              fi
+            '';
           };
         };
     };

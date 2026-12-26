@@ -1,0 +1,267 @@
+//! The conversation, held in memory, and the handling of tool calls.
+
+use crate::{
+    config::Config,
+    perms,
+    tools::{self, Gate, Parsed},
+    ui::{self, Choice, User},
+};
+use anyhow::{ensure, Result};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// Added to the system prompt in unattended mode.
+const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
+    so make reasonable assumptions, and get_url is denied. The first successful save \
+    prints the patch and ends the session, so include every change in it.";
+
+/// What came of answering a message.
+enum Outcome {
+    /// One result per tool call. None means the model has finished.
+    Continue(Vec<Value>),
+    /// A patch was applied or printed.
+    Done,
+}
+
+pub struct Session {
+    config: Config,
+    root: PathBuf,
+    perms: perms::Perms,
+    history: Vec<Value>,
+}
+
+impl Session {
+    pub fn new(config: Config, root: PathBuf) -> Self {
+        let mut system = config.system_prompt.clone();
+        if config.mode.unattended {
+            system = format!("{system}\n\n{UNATTENDED}");
+        }
+        Self {
+            history: vec![json!({"role": "system", "content": system})],
+            perms: perms::Perms::default(),
+            config,
+            root,
+        }
+    }
+
+    /// Send the prompt, then run tool calls until the model is done. `model`
+    /// takes the history and round number and returns the next message.
+    pub fn send(
+        &mut self,
+        prompt: &str,
+        user: &mut dyn User,
+        mut model: impl FnMut(&[Value], usize) -> Result<Value>,
+    ) -> Result<()> {
+        let system = self.history[0]["content"].as_str().unwrap_or_default();
+        ui::start(&self.config, system, prompt);
+        self.history
+            .push(json!({"role": "user", "content": prompt}));
+        let mut round = 0;
+        loop {
+            // At the limit, the user can allow as many rounds again.
+            if round > 0 && round % self.config.limits.rounds == 0 {
+                let prompt = format!("\n{round} tool-calling rounds used. Continue? [y/N]: ");
+                ensure!(
+                    !self.config.mode.unattended && user.choice(&prompt) == "y",
+                    "tool call limit reached"
+                );
+            }
+            round += 1;
+            let msg = model(&self.history, round)?;
+            match self.answer(&msg, user) {
+                Outcome::Done => return Ok(()),
+                Outcome::Continue(results) => {
+                    self.history.push(msg);
+                    if results.is_empty() {
+                        return Ok(());
+                    }
+                    self.history.extend(results);
+                }
+            }
+        }
+    }
+
+    /// Show a message and run its calls.
+    fn answer(&mut self, msg: &Value, user: &mut dyn User) -> Outcome {
+        let unattended = self.config.mode.unattended;
+        let calls = msg["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some(text) = msg["content"].as_str().filter(|t| !t.trim().is_empty()) {
+            if unattended && !calls.is_empty() {
+                // Keep stdout for the patch.
+                eprintln!("{}", ui::clean(text).trim_start_matches('\n').trim_end());
+            } else {
+                ui::response(text);
+            }
+        }
+
+        // Reject malformed calls first, so the user is only asked about real ones.
+        let parsed: Vec<Result<Parsed>> = calls
+            .iter()
+            .map(|call| {
+                let name = call["function"]["name"].as_str().unwrap_or("");
+                let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+                Parsed::new(name, arguments, unattended, &self.config.limits)
+            })
+            .collect();
+
+        // Gather all of the user's input before anything runs.
+        let gated: Vec<&Parsed> = parsed
+            .iter()
+            .flatten()
+            .filter(|p| p.tool.gate != Gate::Free)
+            .collect();
+        let mut decisions = if unattended {
+            perms::unattended(&gated)
+        } else {
+            self.perms.approve(&gated, |prompt| user.choice(prompt))
+        }
+        .into_iter();
+        let questions: Vec<String> = parsed
+            .iter()
+            .flatten()
+            .flat_map(Parsed::questions)
+            .cloned()
+            .collect();
+        let mut answers = user.ask(&questions).into_iter();
+
+        // Attach each decision to its call. Both are in the order of the calls.
+        let parsed: Vec<Result<(Parsed, bool)>> = parsed
+            .into_iter()
+            .map(|parsed| {
+                parsed.map(|p| {
+                    let allowed = p.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
+                    (p, allowed)
+                })
+            })
+            .collect();
+
+        let mut choose = |patch: &str| {
+            if unattended {
+                Choice::Print
+            } else {
+                user.choose(patch)
+            }
+        };
+        let mut env = tools::Env {
+            root: &self.root,
+            hidden: &self.config.hidden_files,
+            model: &self.config.model,
+            limits: &self.config.limits,
+            answers: &mut answers,
+            choose: &mut choose,
+        };
+
+        let mut results = Vec::new();
+        for (call, parsed) in calls.iter().zip(parsed) {
+            let out = parsed.and_then(|(parsed, allowed)| {
+                if allowed {
+                    parsed.run(&mut env)
+                } else if unattended {
+                    Ok(("Permission denied in unattended mode.".into(), false))
+                } else {
+                    Ok(("Permission denied by user.".into(), false))
+                }
+            });
+            let (out, done) = out.unwrap_or_else(|e| {
+                ui::error(&format!("tool failed: {e:#}"));
+                (format!("error: {e:#}"), false)
+            });
+            if done {
+                return Outcome::Done;
+            }
+            results.push(json!({"role": "tool", "tool_call_id": call["id"], "content": out}));
+        }
+        Outcome::Continue(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::testing::project;
+
+    /// A user with scripted answers, who applies every patch.
+    struct Script {
+        choices: Vec<&'static str>,
+    }
+
+    impl User for Script {
+        fn choice(&mut self, _: &str) -> String {
+            assert!(!self.choices.is_empty(), "extra prompt");
+            self.choices.remove(0).into()
+        }
+        fn ask(&mut self, questions: &[String]) -> Vec<String> {
+            questions.iter().map(|q| format!("re {q}")).collect()
+        }
+        fn choose(&mut self, _: &str) -> Choice {
+            Choice::Apply
+        }
+    }
+
+    /// A message from the model that makes these calls.
+    fn calls(list: &[(&str, Value)]) -> Value {
+        let calls: Vec<Value> = list
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"id": i.to_string(),
+                    "function": {"name": name, "arguments": args.to_string()}})
+            })
+            .collect();
+        json!({"role": "assistant", "content": null, "tool_calls": calls})
+    }
+
+    #[test]
+    fn decisions_reach_the_right_calls() {
+        let (_tmp, root) = project(&[("a", "alpha\n"), ("b", "beta\n")]);
+        let mut session = Session::new(Config::default(), root);
+        let first = calls(&[
+            ("read", json!({"path": "a"})),
+            ("ask", json!({"questions": ["q"]})),
+            ("nope", json!({})),
+            ("read", json!({"path": "b"})),
+            ("get_url", json!({"url": "http://example.com"})),
+        ]);
+        let last = json!({"role": "assistant", "content": "done"});
+        let mut replies = vec![first, last].into_iter();
+        let mut user = Script {
+            choices: vec!["p", "n", "y", "n"],
+        };
+        session
+            .send("p", &mut user, |_, _| Ok(replies.next().unwrap()))
+            .unwrap();
+        assert!(user.choices.is_empty());
+        let results: Vec<&str> = session
+            .history
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[0], "Permission denied by user.");
+        assert_eq!(results[1], "Q: q\nA: re q");
+        assert!(results[2].starts_with("error: unknown tool"));
+        assert!(results[3].contains("beta"));
+        assert_eq!(results[4], "Permission denied by user.");
+    }
+
+    #[test]
+    fn an_applied_patch_ends_the_run() {
+        let (_tmp, root) = project(&[("a", "alpha\n")]);
+        let mut session = Session::new(Config::default(), root.clone());
+        let change = json!({"type": "create", "path": "x", "content": ""});
+        let reply = calls(&[
+            ("save", json!({"subject": "s", "changes": [change]})),
+            ("read", json!({"path": "a"})),
+        ]);
+        let mut replies = vec![reply].into_iter();
+        let mut user = Script { choices: vec!["y"] };
+        session
+            .send("p", &mut user, |_, _| Ok(replies.next().unwrap()))
+            .unwrap();
+        assert!(root.join("x").exists());
+    }
+}

@@ -28,7 +28,7 @@ rig [OPTIONS] [PROMPT]...
 | `-m`, `--model <NAME>` | Model to use |
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
-| `-c`, `--config <FILE>` | Read this [config file](#configuration) instead of `./.rig.toml` |
+| `-c`, `--config <FILE>` | Read options from this [config file](#configuration) |
 | `--rounds <N>`, `--read-lines <N>`, … | Change a [limit](#limits) |
 | `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
 | `-v`, `--verbose` | Print API [request and response](#verbose-output) headers and bodies to stderr |
@@ -72,8 +72,8 @@ arguments or stdin.
 - Failed requests are not retried, and reaching the `rounds` limit is an error.
 
 Allowed files are sent to your API provider without review, so check what the
-directory holds first. It can only be turned on with the flag, not in
-`.rig.toml`.
+directory holds first. It can only be turned on with the flag, not in a config
+file.
 
 ### Local and alternative providers
 
@@ -85,19 +85,25 @@ rig -u http://localhost:11434/v1 -m <model> "Summarize this project"
 
 ## Configuration
 
-Options are set with flags or in `./.rig.toml`, read from the directory you
-launch in. Flags take priority.
+Options are set with flags, environment variables or a config file. Flags take
+priority over variables, and variables over the file.
 
-`--config <FILE>` reads that file instead of `./.rig.toml`; the two are not
-combined. The file must exist, and what this section says about `.rig.toml`
-settings applies to it too.
+| Variable | Same as |
+| --- | --- |
+| `RIG_MODEL` | `--model` |
+| `RIG_BASE_URL` | `--base-url` |
+| `RIG_API_KEY` | `--api-key`, without appearing in shell history or process listings |
+
+A config file is only read when you name it with `--config <FILE>`. Nothing is
+loaded from the project by default. rig does not read `.env` files itself; this
+repository's `nix develop` shell loads one into the environment.
 
 | Key | Description |
 | --- | --- |
 | `system_prompt` | Optional; replaces the built-in system prompt. Goes before the tables |
-| `hidden_files` | Optional; [files to hide](#hidden-files) from the tools. Goes before the tables |
-| `[gateway]` `model` | Required unless `--model` is given |
-| `[gateway]` `base_url` | Required unless `--base-url` is given |
+| `hidden_files` | Optional; more [files to hide](#hidden-files) from the tools. Goes before the tables |
+| `[gateway]` `model` | Required unless set by flag or variable |
+| `[gateway]` `base_url` | Required unless set by flag or variable |
 | `[gateway]` `api_key` | Optional; set it if your provider needs one |
 | `[limits]` | Table of [limits](#limits) |
 
@@ -105,7 +111,7 @@ Empty strings count as unset. Here is every option with its default:
 
 ```toml
 # system_prompt = "..."
-hidden_files = [".rig.toml", ".env", ".env.*", "*.lock", "*.pem"]
+hidden_files = []  # added to the default hidden files
 
 [gateway]
 model = ""     # required
@@ -124,21 +130,30 @@ search_line_chars = 300      # characters per line in search
 url_timeout_secs = 30        # get_url timeout
 connect_timeout_secs = 30    # API connection timeout
 response_timeout_secs = 600  # API timeout without data
+response_bytes = 10000000    # largest API response
 questions = 20               # questions per ask call
 error_chars = 500            # characters shown of an unrecognized API error
 ```
 
-To protect your key from untrusted projects, a `base_url` from the config file is
-refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key`
-in the file's `[gateway]` table.
+To protect your key from untrusted config files, a `base_url` from the file is
+refused when the key comes from `--api-key` or `RIG_API_KEY`. Pass `--base-url`,
+set `RIG_BASE_URL`, or set `api_key` in the file's `[gateway]` table.
 
-Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
+A key is only sent over plain `http://` to this machine (`localhost` or a
+loopback address). rig warns if a config file holding a key is accessible to
+other users. Keep such files and `.env` out of version control.
 
 ### Hidden files
 
-`search`, `read` and `list_tree` act as if files matching `hidden_files` don't
-exist, and `save` refuses to change them. Entries are file names or globs, with
-`.gitignore` syntax, matched ignoring case:
+`search`, `read` and `list_tree` act as if hidden files don't exist, and `save`
+refuses to change them. These are hidden by default:
+
+`.rig.toml`, `.env`, `.env.*`, `.envrc`, `.git/`, `.netrc`, `.npmrc`, `.pypirc`,
+`.ssh/`, `.aws/`, `*.lock`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+`id_ed25519*`, `*.tfstate`, `*.tfvars`
+
+The `hidden_files` entries are file names or globs, with `.gitignore` syntax,
+matched ignoring case:
 
 | Entry | Hides |
 | --- | --- |
@@ -151,15 +166,16 @@ exist, and `save` refuses to change them. Entries are file names or globs, with
 As in `.gitignore`, `!` can't show a file inside a hidden directory. Symlinks
 that lead to hidden files are hidden too.
 
-`.rig.toml` and the `--config` file are always hidden, even if `hidden_files`
-leaves them out or has a `!` entry for them. So are links to them.
+`.rig.toml` and the `--config` file are always hidden, even with a `!` entry for
+them. So are links to them.
 
-Setting `hidden_files` **replaces** the default list, so keep the default
-entries unless you mean to expose them. For example:
+`hidden_files` **adds** to the default list. Use `!` entries for exceptions:
 
 ```toml
-hidden_files = [".rig.toml", ".env", ".env.*", "*.lock", "*.pem", "secrets/"]
+hidden_files = ["secrets/", "!Cargo.lock"]
 ```
+
+Each run starts by listing the config file and the entries it added.
 
 ## Tools
 
@@ -200,16 +216,19 @@ Add `.patches/` to your project's `.gitignore`.
 ## Security notes
 
 - File contents and tool results you allow are sent to your API provider.
-- File tools can't see [hidden files](#hidden-files), by default `.rig.toml`,
-  `.env`, `.env.*`, `*.lock` and `*.pem`. **Other secret files are not
-  protected** unless you add them, so take care before allowing `read` or `search`. Repeats of an allowed
-  call run without asking, and see the contents as they are then.
+- File tools can't see [hidden files](#hidden-files). **Other secret files are
+  not protected** unless you add them, so take care before allowing `read` or
+  `search`. Repeats of an allowed call run without asking, and see the contents
+  as they are then.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a
-  service on your local network. Redirects are reported, not followed.
+  service on your local network. Loopback, private and link-local addresses are
+  marked in the prompt, but names are not looked up, so a public-looking name can
+  still lead to one. Redirects are reported, not followed.
+- API redirects are not followed either.
 - `save` refuses to write inside `.git`.
-- A project's `.rig.toml` can replace the system prompt and `hidden_files`,
-  which can expose `.env` and other secrets, so check it in projects you don't
-  trust, especially before using `--unattended`.
+- A config file can replace the system prompt, show hidden files with `!`
+  entries and raise limits, so check one you didn't write before passing it to
+  `--config`.
 - This is not an OS-level sandbox.
 
 ## Limits
@@ -222,13 +241,14 @@ key, with `-` in place of `_`:
 rig --rounds 80 --read-lines 1000 "Summarize this project"
 ```
 
-Or set them in the `[limits]` table of `.rig.toml`. Flags win for each key, and
+Or set them in the `[limits]` table of a config file. Flags win for each key, and
 `rig --help` lists every flag.
 
 ## Development
 
-With Nix flakes, `nix develop` provides the toolchain plus `build` and `run`
-shortcuts (x86_64 Linux, aarch64 Linux and Apple Silicon macOS).
+rig is Unix only. With Nix flakes, `nix develop` provides the toolchain and loads
+`.env` if there is one (x86_64 Linux, aarch64 Linux and Apple Silicon macOS).
+`nix flake check` runs the tests, clippy, the format check and `cargo audit`.
 
 ```sh
 cargo build
@@ -236,5 +256,30 @@ cargo test
 cargo clippy
 cargo fmt
 ```
+
+### Code map
+
+| File | Contents |
+| --- | --- |
+| `src/main.rs` | Startup and the prompt |
+| `src/config/` | Flags, variables, the config file, limits and help |
+| `src/session/` | The conversation and tool call handling |
+| `src/api.rs` | API requests and retries |
+| `src/perms.rs` | Which calls are allowed |
+| `src/tools/mod.rs` | The tool registry and tools |
+| `src/tools/save.rs` | Planning, rendering, applying and saving patches |
+| `src/paths.rs` | Path confinement and hidden files: the security boundary |
+| `src/net.rs` | Recognizing local URLs |
+| `src/ui.rs` | Output and prompts |
+
+The flow is `main` → `config::load` → `Session::send` → `Api::request` and
+`Session::answer` → `perms` → `Parsed::run`.
+
+### Adding a tool
+
+1. In `src/tools/`, write an arguments struct with `deny_unknown_fields`, a schema
+   function and its `Call` implementation.
+2. Add an entry to `TOOLS`. Permissions and help follow from it.
+3. Add a row to the [tools table](#tools); a test checks for it.
 
 

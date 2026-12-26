@@ -1,4 +1,7 @@
+mod api;
 mod config;
+mod net;
+mod paths;
 mod perms;
 mod session;
 mod tools;
@@ -6,7 +9,10 @@ mod ui;
 
 use anyhow::Result;
 use session::Session;
-use std::{env, io::{self, IsTerminal, Read}};
+use std::{
+    env,
+    io::{self, IsTerminal, Read},
+};
 
 fn main() -> Result<()> {
     // Fails only if a provider is already installed, and nothing else installs one.
@@ -26,6 +32,7 @@ fn main() -> Result<()> {
         }
     };
     let root = env::current_dir()?.canonicalize()?;
+    let api = api::Api::new(&config, &root);
     let mut session = Session::new(config, root);
 
     if piped {
@@ -38,7 +45,8 @@ fn main() -> Result<()> {
         ui::error("empty prompt");
         std::process::exit(2);
     }
-    if let Err(e) = session.send(prompt) {
+    let model = |history: &[_], round| api.request(history, round);
+    if let Err(e) = session.send(prompt, &mut ui::Terminal, model) {
         ui::error(&format!("{e:#}"));
         std::process::exit(1);
     }

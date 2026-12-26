@@ -1,40 +1,24 @@
-use crate::ui;
-use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    path::{Component, Path, PathBuf},
+use crate::{
+    tools::{Gate, Parsed},
+    ui,
 };
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// What a yes covers: a tool, its search pattern if any, and its path.
-type Target = (String, Option<String>, PathBuf);
-
-/// None for calls that need approval every time.
-fn target(tool: &str, args: &Value) -> Option<Target> {
-    let pattern = match tool {
-        "search" => Some(args["pattern"].as_str()?.to_string()),
-        "read" | "list_tree" => None,
-        _ => return None,
-    };
-    // "./a" and "a" are the same file.
-    let path = Path::new(args["path"].as_str().unwrap_or("."))
-        .components()
-        .filter(|&c| c != Component::CurDir)
-        .collect();
-    Some((tool.to_string(), pattern, path))
-}
+type Target = (&'static str, Option<String>, PathBuf);
 
 /// Decide without asking: reading the project is allowed, and nothing else.
-pub fn unattended(calls: &[(&str, &Value)]) -> Vec<bool> {
+pub fn unattended(calls: &[&Parsed]) -> Vec<bool> {
     let allowed: Vec<bool> = calls
         .iter()
-        .map(|&(tool, _)| matches!(tool, "search" | "read" | "list_tree"))
+        .map(|call| call.tool.gate == Gate::Once)
         .collect();
     let lines = |wanted: bool| -> Vec<String> {
         calls
             .iter()
             .zip(&allowed)
             .filter(|&(_, &a)| a == wanted)
-            .map(|(&(tool, args), _)| ui::summary(tool, args))
+            .map(|(call, _)| call.summary())
             .collect()
     };
     permitted_group(&lines(true));
@@ -52,28 +36,34 @@ fn permitted_group(lines: &[String]) {
 
 /// Targets that are allowed until rig exits. Nothing is stored on disk.
 #[derive(Default)]
-pub struct Perms { granted: BTreeSet<Target> }
+pub struct Perms {
+    granted: BTreeSet<Target>,
+}
 
 impl Perms {
-    /// Takes (tool, arguments) pairs and returns whether each is allowed.
-    pub fn approve(&mut self, calls: &[(&str, &Value)]) -> Vec<bool> {
-        self.approve_with(calls, ui::choice)
-    }
-
     fn covers(&self, target: &Option<Target>) -> bool {
         target.as_ref().is_some_and(|t| self.granted.contains(t))
     }
 
-    fn approve_with(&mut self, calls: &[(&str, &Value)], mut choice: impl FnMut(&str) -> String)
-        -> Vec<bool> {
-        let targets: Vec<Option<Target>> = calls.iter().map(|&(t, a)| target(t, a)).collect();
-        let line = |i: usize| ui::summary(calls[i].0, calls[i].1);
+    /// Returns whether each call is allowed, asking through `choice`.
+    pub fn approve(
+        &mut self,
+        calls: &[&Parsed],
+        mut choice: impl FnMut(&str) -> String,
+    ) -> Vec<bool> {
+        let targets: Vec<Option<Target>> = calls.iter().map(|call| call.target()).collect();
+        let line = |i: usize| calls[i].summary();
         let mut allowed: Vec<bool> = targets.iter().map(|t| self.covers(t)).collect();
         let (permitted, pending): (Vec<usize>, Vec<usize>) =
             (0..calls.len()).partition(|&i| allowed[i]);
-        let lines = |indices: &[usize]| -> Vec<String> { indices.iter().map(|&i| line(i)).collect() };
+        let lines =
+            |indices: &[usize]| -> Vec<String> { indices.iter().map(|&i| line(i)).collect() };
         permitted_group(&lines(&permitted));
-        ui::group(&lines(&pending), "tool call needs permission", "tool calls need permission");
+        ui::group(
+            &lines(&pending),
+            "tool call needs permission",
+            "tool calls need permission",
+        );
 
         if pending.len() > 1 {
             match choice("Allow all? [y]es / [p]ick / [N]o: ").as_str() {
@@ -111,25 +101,45 @@ impl Perms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::config::Limits;
+    use serde_json::{json, Value};
+
+    fn parsed(calls: &[(&str, &Value)]) -> Vec<Parsed> {
+        let limits = Limits::default();
+        calls
+            .iter()
+            .map(|(name, args)| Parsed::new(name, &args.to_string(), false, &limits).unwrap())
+            .collect()
+    }
 
     fn run(p: &mut Perms, calls: &[(&str, &Value)], answers: &[&str]) -> Vec<bool> {
+        let calls = parsed(calls);
+        let calls: Vec<&Parsed> = calls.iter().collect();
         let mut it = answers.iter();
-        let out = p.approve_with(calls, |_| it.next().expect("extra prompt").to_string());
+        let out = p.approve(&calls, |_| it.next().expect("extra prompt").to_string());
         assert!(it.next().is_none(), "unused answer");
         out
     }
 
     #[test]
     fn unattended_only_reads() {
-        let args = json!({});
-        let calls = ["search", "read", "list_tree", "get_url"].map(|t| (t, &args));
+        let search = json!({"pattern": "x"});
+        let read = json!({"path": "a"});
+        let list = json!({});
+        let url = json!({"url": "http://u"});
+        let calls = parsed(&[
+            ("search", &search),
+            ("read", &read),
+            ("list_tree", &list),
+            ("get_url", &url),
+        ]);
+        let calls: Vec<&Parsed> = calls.iter().collect();
         assert_eq!(unattended(&calls), [true, true, true, false]);
     }
 
     #[test]
     fn get_url_is_asked_every_time() {
-        let (file, url) = (json!({"path": "a"}), json!({"url": "u"}));
+        let (file, url) = (json!({"path": "a"}), json!({"url": "http://u"}));
         let again = json!({"path": "./a", "start": 2});
         let calls = [("read", &file), ("get_url", &url), ("read", &again)];
         let mut p = Perms::default();
@@ -140,7 +150,10 @@ mod tests {
         assert_eq!(run(&mut p, &calls, &[""]), [true, false, true]);
 
         let mut p = Perms::default();
-        assert_eq!(run(&mut p, &calls, &["p", "n", "y", "y"]), [false, true, true]);
+        assert_eq!(
+            run(&mut p, &calls, &["p", "n", "y", "y"]),
+            [false, true, true]
+        );
         let mut p = Perms::default();
         assert_eq!(run(&mut p, &calls, &["p", "y", "n"]), [true, false, true]);
     }
@@ -151,9 +164,10 @@ mod tests {
         let first = json!({"pattern": "x"});
         let same = json!({"pattern": "x", "path": ".", "after": 2});
         let other = json!({"pattern": "y"});
+        let list = json!({});
         assert_eq!(run(&mut p, &[("search", &first)], &["y"]), [true]);
         assert_eq!(run(&mut p, &[("search", &same)], &[]), [true]);
         assert_eq!(run(&mut p, &[("search", &other)], &["n"]), [false]);
-        assert_eq!(run(&mut p, &[("list_tree", &first)], &["n"]), [false]);
+        assert_eq!(run(&mut p, &[("list_tree", &list)], &["n"]), [false]);
     }
 }
