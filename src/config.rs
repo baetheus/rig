@@ -134,9 +134,9 @@ fn limit_parser() -> RangedU64ValueParser<usize> {
 
 // The doc comment is the description in the help.
 /// rig - a minimal AI coding harness for Chat Completions APIs
-/// Answers the prompt from arguments, stdin or both, then exits. With neither,
-/// starts an interactive prompt. Options go before the prompt; use -- if the
-/// prompt starts with a dash.
+/// Answers the prompt from arguments, stdin or both, then exits. Run without
+/// arguments or piped input, it prints this help. Options go before the prompt;
+/// use -- if the prompt starts with a dash.
 #[derive(Default, Parser)]
 #[command(
     name = "rig",
@@ -164,10 +164,6 @@ const NOTES: &str = "
     --api-key, which is also visible in shell history and process listings.
     Tools cannot access .rig.toml or .env files.
 
-INTERACTIVE COMMANDS:
-    /help                  Show this help
-    /exit                  Quit (or press Ctrl-D)
-
 TOOLS (all file access is confined to the current directory):
     search                 Regex search with optional context lines    [asks once]
     read                   Read a file or a range of lines             [asks once]
@@ -183,7 +179,7 @@ TOOLS (all file access is confined to the current directory):
 
     When several calls need permission, answer y to allow all of them,
     p to pick one by one, or N to deny all. Calls already allowed are noted.
-    Each response starts with its UTC time, prompt and round numbers, elapsed
+    Each response starts with its UTC time, round number, elapsed
     time and token counts. A patch is shown with the chat text,
     then you choose: y (apply), s (save patchfile without applying) or N (reject,
     with an optional message). After a patch is applied, the program exits. rig
@@ -205,8 +201,8 @@ EXAMPLES:
     cat build.log | rig \"why did this fail?\"
     rig \"Summarize this project\" > summary.md
     cat src/main.rs | rig explain this file
-    rig -u <url> -k <key> -m <name>
-    rig -u http://localhost:11434/v1 -m <name>
+    rig -u <url> -k <key> -m <name> explain this project
+    rig -u http://localhost:11434/v1 -m <name> explain this project
 ";
 
 /// The config file keys, then the notes.

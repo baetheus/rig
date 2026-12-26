@@ -39,8 +39,6 @@ pub struct Session {
     agent: ureq::Agent,
     history: Vec<Value>,
     limits: Limits,
-    /// Prompts sent so far, including ones that failed.
-    prompts: usize,
     /// Never ask the user anything.
     unattended: bool,
 }
@@ -69,26 +67,14 @@ impl Session {
             model: gateway.model.unwrap_or_default(),
             root,
             limits,
-            prompts: 0,
             unattended: mode.unattended,
         }
     }
 
-    /// Add a prompt and answer it. A turn that fails is dropped.
+    /// Send the prompt, then run tool calls until the model is done.
     pub fn send(&mut self, prompt: &str) -> Result<()> {
-        let start = self.history.len();
-        self.prompts += 1;
         self.history
             .push(json!({"role": "user", "content": prompt}));
-        let result = self.turn();
-        if result.is_err() {
-            self.history.truncate(start);
-        }
-        result
-    }
-
-    /// Request messages and run their tool calls until the model is done.
-    fn turn(&mut self) -> Result<()> {
         let mut round = 0;
         loop {
             // At the limit, the user can allow as many rounds again.
@@ -156,7 +142,7 @@ impl Session {
             }
         };
         let res: Value = serde_json::from_slice(&bytes).context("no valid JSON from the server")?;
-        ui::metadata(&res["usage"], self.prompts, round, started.elapsed());
+        ui::metadata(&res["usage"], round, started.elapsed());
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
             return Err(anyhow!("unexpected response: {res}"));

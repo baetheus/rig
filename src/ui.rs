@@ -83,12 +83,12 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
 }
 
 /// Print the line that starts each response from the model.
-pub fn metadata(usage: &Value, prompt: usize, round: usize, elapsed: Duration) {
-    eprintln!("\n{}", header(Utc::now(), usage, prompt, round, elapsed));
+pub fn metadata(usage: &Value, round: usize, elapsed: Duration) {
+    eprintln!("\n{}", header(Utc::now(), usage, round, elapsed));
 }
 
 /// Token counts include how many the provider served from its cache.
-fn header(now: DateTime<Utc>, usage: &Value, prompt: usize, round: usize, elapsed: Duration) -> String {
+fn header(now: DateTime<Utc>, usage: &Value, round: usize, elapsed: Duration) -> String {
     let tokens = match usage["prompt_tokens"].as_u64() {
         Some(input) => {
             let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
@@ -100,7 +100,7 @@ fn header(now: DateTime<Utc>, usage: &Value, prompt: usize, round: usize, elapse
         None => "not reported".into(),
     };
     format!(
-        "[{} UTC | prompt {prompt}, round {round} | {:.1}s | tokens: {tokens}]",
+        "[{} UTC | round {round} | {:.1}s | tokens: {tokens}]",
         now.format("%Y-%m-%d %H:%M:%S"),
         elapsed.as_secs_f64(),
     )
@@ -176,10 +176,10 @@ mod tests {
         let now = DateTime::from_timestamp(19_782 * 86_400 + 3_661, 0).unwrap();
         let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
         assert_eq!(
-            header(now, &usage, 2, 3, Duration::from_millis(1500)),
-            "[2024-02-29 01:01:01 UTC | prompt 2, round 3 | 1.5s | tokens: 10 in (0 cached), 2 out]"
+            header(now, &usage, 3, Duration::from_millis(1500)),
+            "[2024-02-29 01:01:01 UTC | round 3 | 1.5s | tokens: 10 in (0 cached), 2 out]"
         );
-        assert!(header(now, &Value::Null, 1, 1, Duration::ZERO).ends_with("tokens: not reported]"));
+        assert!(header(now, &Value::Null, 1, Duration::ZERO).ends_with("tokens: not reported]"));
     }
 
     #[test]

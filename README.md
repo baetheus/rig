@@ -20,7 +20,7 @@ base_url = "..."
 api_key = "..."   # if your provider needs one
 model = "..."
 EOF
-rig
+rig "Summarize this project"
 ```
 
 ### Requirements
@@ -37,7 +37,7 @@ You don't need the `git` command, and your project doesn't need to be a Git repo
 rig [OPTIONS] [PROMPT]...
 ```
 
-rig answers the prompt from arguments, stdin or both, then exits. With neither, it starts an interactive prompt. Options go before the prompt; use `--` if the prompt starts with a dash.
+rig answers the prompt from arguments, stdin or both, then exits. Run without arguments or piped input, it prints help. Options go before the prompt; use `--` if the prompt starts with a dash.
 
 | Option | Description |
 | --- | --- |
@@ -49,18 +49,7 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
-### Interactive use
-
-Enter one prompt per line. Applying a patch exits the program.
-
-If the connection to the model times out, or the provider returns HTTP 429 or a 5xx error, rig offers to retry the last request. If you decline, or the request fails in any other way, the turn is dropped from the history. When a prompt reaches the `rounds` limit, rig asks whether to continue for as many rounds again. The conversation is held in memory and is gone when rig exits.
-
-| Command | Description |
-| --- | --- |
-| `/help` | Show help |
-| `/exit` | Quit (or press Ctrl-D) |
-
-### One-shot prompts
+### Prompts
 
 ```sh
 rig "Where is the config parsed?"
@@ -71,6 +60,8 @@ rig "Summarize this project" > summary.md
 With both arguments and piped input, the input is appended to the prompt.
 
 Permission prompts go to stderr, so redirected stdout stays free of them. When stdin is a pipe, your answers are read from the terminal, never from the piped text. Without a terminal, anything not already allowed is denied.
+
+If the connection to the model times out, or the provider returns HTTP 429 or a 5xx error, rig offers to retry the request. If you decline, or the request fails in any other way, rig exits with an error. At the `rounds` limit, rig asks whether to continue for as many rounds again. The conversation is held in memory and is gone when rig exits.
 
 ### Unattended mode
 
@@ -93,7 +84,7 @@ Allowed files are sent to your API provider without review, so check what the di
 The API key is optional. For example, with a local Ollama server:
 
 ```sh
-rig -u http://localhost:11434/v1 -m <model>
+rig -u http://localhost:11434/v1 -m <model> "Summarize this project"
 ```
 
 ## Configuration
@@ -202,7 +193,7 @@ Add `.patches/` to your project's `.gitignore`.
 The [example config](#configuration) lists every limit and its default. Values are whole numbers from 1 to 4294967295. Each limit has a flag named after its key, with `-` in place of `_`:
 
 ```sh
-rig --rounds 80 --read-lines 1000
+rig --rounds 80 --read-lines 1000 "Summarize this project"
 ```
 
 Or set them in the `[limits]` table of `.rig.toml`. Flags win for each key, and `rig --help` lists every flag.
@@ -210,9 +201,9 @@ Responses are not streamed.
 
 ## Token caching
 
-Most providers cache a repeated prompt prefix automatically. rig appends to the history and only removes a failed turn, so the prefix stays the same. For `api.openai.com` it also sends a per-project `prompt_cache_key`. 
+Most providers cache a repeated prompt prefix automatically. rig only appends to the history, so the prefix stays the same. For `api.openai.com` it also sends a per-project `prompt_cache_key`. 
 
-Each response starts with a line on stderr showing the UTC time, your prompt number, the round within that prompt, the time the request took, and token and cache counts if the provider reports them. Response text is printed as written, without colors or markdown rendering.
+Each response starts with a line on stderr showing the UTC time, the round number, the time the request took, and token and cache counts if the provider reports them. Response text is printed as written, without colors or markdown rendering.
 
 ## Development
 
