@@ -25,15 +25,29 @@ fn target(tool: &str, args: &Value) -> Option<Target> {
 
 /// Decide without asking: reading the project is allowed, and nothing else.
 pub fn unattended(calls: &[(&str, &Value)]) -> Vec<bool> {
-    calls
+    let allowed: Vec<bool> = calls
         .iter()
-        .map(|&(tool, args)| {
-            let allowed = matches!(tool, "search" | "read" | "list_tree");
-            let verdict = if allowed { "allowed" } else { "denied" };
-            eprintln!("{verdict}: {}", ui::summary(tool, args));
-            allowed
-        })
-        .collect()
+        .map(|&(tool, _)| matches!(tool, "search" | "read" | "list_tree"))
+        .collect();
+    let lines = |wanted: bool| -> Vec<String> {
+        calls
+            .iter()
+            .zip(&allowed)
+            .filter(|&(_, &a)| a == wanted)
+            .map(|(&(tool, args), _)| ui::summary(tool, args))
+            .collect()
+    };
+    permitted_group(&lines(true));
+    ui::group(&lines(false), "tool call denied", "tool calls denied");
+    allowed
+}
+
+fn permitted_group(lines: &[String]) {
+    ui::group(
+        lines,
+        "tool call already has permission",
+        "tool calls already have permission",
+    );
 }
 
 /// Targets that are allowed until rig exits. Nothing is stored on disk.
@@ -57,20 +71,11 @@ impl Perms {
         let mut allowed: Vec<bool> = targets.iter().map(|t| self.covers(t)).collect();
         let (permitted, pending): (Vec<usize>, Vec<usize>) =
             (0..calls.len()).partition(|&i| allowed[i]);
-        if !permitted.is_empty() {
-            let s = if permitted.len() == 1 { "" } else { "s" };
-            eprintln!("\n{} tool call{s} already permitted:", permitted.len());
-            for &i in &permitted {
-                eprintln!("  {}", line(i));
-            }
-        }
-        if pending.is_empty() { return allowed; }
+        let lines = |indices: &[usize]| -> Vec<String> { indices.iter().map(|&i| line(i)).collect() };
+        permitted_group(&lines(&permitted));
+        ui::group(&lines(&pending), "tool call needs permission", "tool calls need permission");
 
         if pending.len() > 1 {
-            eprintln!("\n{} tool calls need permission:", pending.len());
-            for (n, &i) in pending.iter().enumerate() {
-                eprintln!("  {}. {}", n + 1, line(i));
-            }
             match choice("Allow all? [y]es / [p]ick / [N]o: ").as_str() {
                 "y" => {
                     for &i in &pending {
@@ -90,8 +95,10 @@ impl Perms {
                 allowed[i] = true;
                 continue;
             }
-            let count = if pending.len() > 1 { format!("[{}/{}] ", n + 1, pending.len()) } else { String::new() };
-            eprintln!("\n{count}{}", line(i));
+            // A single call was just listed.
+            if pending.len() > 1 {
+                eprintln!("\n[{}/{}] {}", n + 1, pending.len(), line(i));
+            }
             if choice("Allow? [y/N]: ") == "y" {
                 allowed[i] = true;
                 self.granted.extend(targets[i].clone());

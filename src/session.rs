@@ -84,6 +84,13 @@ impl Session {
 
     /// Send the prompt, then run tool calls until the model is done.
     pub fn send(&mut self, prompt: &str) -> Result<()> {
+        ui::start(
+            &self.base,
+            &self.model,
+            self.unattended,
+            self.history[0]["content"].as_str().unwrap_or_default(),
+            prompt,
+        );
         self.history
             .push(json!({"role": "user", "content": prompt}));
         let mut round = 0;
@@ -169,15 +176,11 @@ impl Session {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // With a patch to review, hold the text so it is shown right above it.
-        let mut text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
-        if self.unattended && !calls.is_empty() {
-            // Keep stdout for the patch.
-            if let Some(text) = text.take() {
-                eprintln!("{}", ui::clean(text));
-            }
-        } else if !calls.iter().any(|c| c["function"]["name"] == "save") {
-            if let Some(text) = text.take() {
+        if let Some(text) = msg["content"].as_str().filter(|t| !t.trim().is_empty()) {
+            if self.unattended && !calls.is_empty() {
+                // Keep stdout for the patch.
+                eprintln!("{}", ui::clean(text).trim_start_matches('\n').trim_end());
+            } else {
                 ui::response(text);
             }
         }
@@ -219,9 +222,6 @@ impl Session {
         let mut answers = ui::ask(&questions).into_iter();
 
         let mut choose = |patch: &str| {
-            if let Some(text) = text.take() {
-                ui::response(text);
-            }
             if self.unattended {
                 tools::Choice::Print
             } else {
@@ -237,7 +237,7 @@ impl Session {
             choose: &mut choose,
         };
 
-        let results = calls
+        calls
             .iter()
             .zip(parsed)
             .map(|(call, parsed)| {
@@ -267,12 +267,7 @@ impl Session {
                     });
                 json!({"role": "tool", "tool_call_id": call["id"], "content": out})
             })
-            .collect();
-        // Still unshown if the patch couldn't be built.
-        if let Some(text) = text {
-            ui::response(text);
-        }
-        results
+            .collect()
     }
 }
 

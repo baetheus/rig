@@ -38,8 +38,34 @@ pub fn choice(prompt: &str) -> String {
     read_answer(prompt).unwrap_or_default().to_lowercase()
 }
 
-/// Show every question, take answers one at a time, then allow changes before
-/// they are submitted.
+/// Print what a run starts with.
+pub fn start(base_url: &str, model: &str, unattended: bool, system: &str, prompt: &str) {
+    let mode = if unattended { "unattended" } else { "interactive" };
+    for (name, value) in [
+        ("Base URL", base_url),
+        ("Model", model),
+        ("Mode", mode),
+        ("System Prompt", system),
+        ("Prompt", prompt),
+    ] {
+        eprintln!("{name}: {}", clean(value));
+    }
+}
+
+/// Print a count line, then the indented items. Prints nothing if there are none.
+pub fn group(items: &[String], one: &str, many: &str) {
+    if items.is_empty() {
+        return;
+    }
+    let what = if items.len() == 1 { one } else { many };
+    eprintln!("\n{} {what}:", items.len());
+    for item in items {
+        eprintln!("  {item}");
+    }
+}
+
+/// Ask the questions one at a time, then allow changes before the answers are
+/// submitted.
 pub fn ask(questions: &[String]) -> Vec<String> {
     ask_with(questions, read_answer)
 }
@@ -50,15 +76,13 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
     }
     let total = questions.len();
     let line = |n: usize| format!("{}. {}", n + 1, clean(&questions[n]).replace('\n', " "));
-    eprintln!("\nThe assistant has {total} question(s):");
-    for n in 0..total {
-        eprintln!("  {}", line(n));
-    }
+    let what = if total == 1 { "question has" } else { "questions have" };
+    eprintln!("\n{total} {what} been asked:");
     let mut answers = vec![String::new(); total];
     let mut todo: Vec<usize> = (0..total).collect();
     'answering: loop {
         for &n in &todo {
-            eprintln!("\n{}", line(n));
+            eprintln!("  {}", line(n));
             answers[n] = read("> ").unwrap_or_default();
         }
         eprintln!("\nYour answers:");
@@ -84,7 +108,7 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
 
 /// Print the line that starts each response from the model.
 pub fn metadata(usage: &Value, round: usize, elapsed: Duration) {
-    eprintln!("\n{}", header(Utc::now(), usage, round, elapsed));
+    eprintln!("\n\n{}", header(Utc::now(), usage, round, elapsed));
 }
 
 /// Token counts include how many the provider served from its cache.
@@ -111,9 +135,10 @@ pub fn error(message: &str) {
     eprintln!("error: {message}");
 }
 
-/// Show the model's text as written.
+/// Show the model's text as written, without surrounding blank lines, so the
+/// spacing around it stays the same.
 pub fn response(text: &str) {
-    println!("{}", clean(text));
+    println!("{}", clean(text).trim_start_matches('\n').trim_end());
 }
 
 pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {

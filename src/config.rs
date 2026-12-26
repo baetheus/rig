@@ -118,8 +118,8 @@ impl Default for Limits {
         Self {
             rounds: 40,
             output_bytes: 40_000,
-            read_lines: 400,
-            read_line_chars: 500,
+            read_lines: 1200,
+            read_line_chars: 1000,
             read_file_bytes: 5_000_000,
             list_entries: 1000,
             search_context_lines: 20,
@@ -186,10 +186,11 @@ TOOLS (all file access is confined to the current directory):
     search. get_url needs a y for every call.
 
     When several calls need permission, answer y to allow all of them,
-    p to pick one by one, or N to deny all. Calls already allowed are noted.
+    p to pick one by one, or N to deny all. Calls already allowed are listed.
+    A run starts with the base URL, model, mode, system prompt and prompt.
     Each response starts with its UTC time, round number, elapsed
-    time and token counts. A patch is shown with the chat text,
-    then you choose: y (apply), s (save patchfile without applying) or N (reject,
+    time and token counts, followed by the chat text. When shown a patch,
+    you choose: y (apply), s (save patchfile without applying) or N (reject,
     with an optional message). After a patch is applied, the program exits. rig
     writes no other files.
 
@@ -223,8 +224,14 @@ fn after_help() -> String {
             row(&format!("{} = \"..\"", arg.get_id()), &help)
         })
         .collect();
-    let system = row("system_prompt = \"..\"", "Replaces the built-in system prompt");
-    let hidden = row("hidden_files = [\"..\"]", "Files and globs to hide from tools");
+    let system = row(
+        "system_prompt = \"..\"",
+        "Replaces the built-in system prompt",
+    );
+    let hidden = row(
+        "hidden_files = [\"..\"]",
+        "Files and globs to hide from tools",
+    );
     let limits = row("read_lines = 400", "Any limit flag, with _ for -");
     format!(
         "CONFIGURATION:\n    Options are also read from ./{FILE} if it exists. Flags win.\n    \
@@ -251,7 +258,9 @@ fn parse_file(text: &str) -> Result<Settings> {
     let mut settings: Settings = toml::from_str(text).map_err(|e| {
         // Neither the line nor the bad value is quoted: either may be the key.
         let mut message = match e.message().rsplit_once(", expected ") {
-            Some((found, expected)) if found.starts_with("invalid ") => format!("expected {expected}"),
+            Some((found, expected)) if found.starts_with("invalid ") => {
+                format!("expected {expected}")
+            }
             _ => e.message().to_string(),
         };
         // These were top-level keys once.
@@ -262,7 +271,11 @@ fn parse_file(text: &str) -> Result<Settings> {
             message.push_str("; it belongs under [gateway]");
         }
         let line = e.span().map_or(String::new(), |span| {
-            let newlines = text.bytes().take(span.start).filter(|&b| b == b'\n').count();
+            let newlines = text
+                .bytes()
+                .take(span.start)
+                .filter(|&b| b == b'\n')
+                .count();
             format!(" at line {}", newlines + 1)
         });
         anyhow!("invalid {FILE}{line}: {message}")
@@ -294,8 +307,10 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
     let (flag, saved) = (flags.gateway, file.gateway);
     // An untrusted project must not be able to send your key elsewhere.
     if flag.api_key.is_some() && flag.base_url.is_none() && saved.base_url.is_some() {
-        return Err(anyhow!("{FILE} sets base_url but the API key is from --api-key; \
-            pass --base-url, or set api_key under [gateway] in {FILE}"));
+        return Err(anyhow!(
+            "{FILE} sets base_url but the API key is from --api-key; \
+            pass --base-url, or set api_key under [gateway] in {FILE}"
+        ));
     }
     Ok(Settings {
         system_prompt: flags.system_prompt.or(file.system_prompt),
@@ -310,7 +325,10 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
 }
 
 /// Parse the command line, with the file's limits as the defaults so flags win.
-fn parse<T: Into<OsString> + Clone>(args: impl IntoIterator<Item = T>, file: &Limits) -> Result<Cli> {
+fn parse<T: Into<OsString> + Clone>(
+    args: impl IntoIterator<Item = T>,
+    file: &Limits,
+) -> Result<Cli> {
     let mut command = Cli::command();
     for (name, value) in toml::Table::try_from(file)? {
         command = command.mut_arg(name, |arg| arg.default_value(value.to_string()));
@@ -331,11 +349,23 @@ pub fn load() -> Result<(Config, String)> {
         Err(e) => return Err(anyhow!("could not read {FILE}: {e}")),
     };
     let cli = parse(&args, &file.limits)?;
-    let flags = Settings { gateway: cli.gateway, ..Settings::default() };
-    let Settings { system_prompt, hidden_files, gateway, .. } = merge(flags, file)?;
+    let flags = Settings {
+        gateway: cli.gateway,
+        ..Settings::default()
+    };
+    let Settings {
+        system_prompt,
+        hidden_files,
+        gateway,
+        ..
+    } = merge(flags, file)?;
     let mut missing = Vec::new();
-    if gateway.model.is_none() { missing.push("model under [gateway] (or --model)"); }
-    if gateway.base_url.is_none() { missing.push("base_url under [gateway] (or --base-url)"); }
+    if gateway.model.is_none() {
+        missing.push("model under [gateway] (or --model)");
+    }
+    if gateway.base_url.is_none() {
+        missing.push("base_url under [gateway] (or --base-url)");
+    }
     if !missing.is_empty() {
         return Err(anyhow!("missing required options: {}", missing.join(", ")));
     }
@@ -360,27 +390,53 @@ mod tests {
     #[test]
     fn flags_win_and_keys_stay_put() {
         let file = || parse_file("[gateway]\nmodel = 'a'\nbase_url = 'b'\napi_key = 'c'").unwrap();
-        let flags = |gateway| Settings { gateway, ..Settings::default() };
-        let model = Gateway { model: Some("m".into()), ..Gateway::default() };
+        let flags = |gateway| Settings {
+            gateway,
+            ..Settings::default()
+        };
+        let model = Gateway {
+            model: Some("m".into()),
+            ..Gateway::default()
+        };
         let merged = merge(flags(model), file()).unwrap();
         assert_eq!(merged.gateway.model.as_deref(), Some("m"));
         assert_eq!(merged.gateway.api_key.as_deref(), Some("c"));
-        let key = Gateway { api_key: Some("k".into()), ..Gateway::default() };
+        let key = Gateway {
+            api_key: Some("k".into()),
+            ..Gateway::default()
+        };
         assert!(merge(flags(key), file()).is_err());
         assert!(parse_file("[gateway]\nmodle = 'a'").is_err());
         assert!(parse_file("[gateway]\nmodel = 1").is_err());
-        assert!(parse_file("[gateway]\nmodel = ' '").unwrap().gateway.model.is_none());
+        assert!(parse_file("[gateway]\nmodel = ' '")
+            .unwrap()
+            .gateway
+            .model
+            .is_none());
         let old = parse_file("model = 'a'").err().unwrap().to_string();
         assert!(old.contains("under [gateway]"), "{old}");
-        let error = parse_file("[gateway]\napi_key = 12345").err().unwrap().to_string();
-        assert!(error.contains("line 2") && !error.contains("12345"), "{error}");
+        let error = parse_file("[gateway]\napi_key = 12345")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("line 2") && !error.contains("12345"),
+            "{error}"
+        );
     }
 
     #[test]
     fn help_lists_every_option() {
         Cli::command().debug_assert();
         let help = help();
-        for text in ["--base-url <URL>", "base_url = \"..\"", "--rounds <N>", "[default: 40]", "--unattended", "hidden_files = [\"..\"]"] {
+        for text in [
+            "--base-url <URL>",
+            "base_url = \"..\"",
+            "--rounds <N>",
+            "[default: 40]",
+            "--unattended",
+            "hidden_files = [\"..\"]",
+        ] {
             assert!(help.contains(text), "{text}\n{help}");
         }
     }
@@ -388,7 +444,10 @@ mod tests {
     #[test]
     fn readme_example_shows_the_defaults() {
         let readme = include_str!("../README.md");
-        let example = readme.split("```toml\n").nth(1).and_then(|s| s.split("```").next());
+        let example = readme
+            .split("```toml\n")
+            .nth(1)
+            .and_then(|s| s.split("```").next());
         let settings = parse_file(example.unwrap()).unwrap();
         assert_eq!(settings.system_prompt.as_deref(), Some(SYSTEM));
         assert_eq!(settings.hidden_files.unwrap(), HIDDEN_FILES);
@@ -400,7 +459,15 @@ mod tests {
     #[test]
     fn limit_flags_win_over_the_file() {
         let file = parse_file("[limits]\nrounds = 9\nlist_entries = 5").unwrap();
-        let args = ["rig", "--rounds=2", "--questions", "3", "--read-lines=4", "say", "--rounds"];
+        let args = [
+            "rig",
+            "--rounds=2",
+            "--questions",
+            "3",
+            "--read-lines=4",
+            "say",
+            "--rounds",
+        ];
         let cli = parse(args, &file.limits).unwrap();
         assert_eq!(cli.prompt, ["say", "--rounds"]);
         assert_eq!((cli.limits.rounds, cli.limits.questions), (2, 3));
@@ -408,7 +475,12 @@ mod tests {
         for bad in ["--rounds=0", "--rounds=4294967296", "--rounds", "--nope=1"] {
             assert!(Cli::try_parse_from(["rig", bad]).is_err(), "{bad}");
         }
-        for bad in ["rounds = -1", "rounds = 0", "rounds = 4294967296", "nope = 1"] {
+        for bad in [
+            "rounds = -1",
+            "rounds = 0",
+            "rounds = 4294967296",
+            "nope = 1",
+        ] {
             assert!(parse_file(&format!("[limits]\n{bad}")).is_err(), "{bad}");
         }
     }
