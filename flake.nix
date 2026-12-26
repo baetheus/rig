@@ -23,6 +23,11 @@
         "aarch64-darwin"
       ];
 
+      # Lets other flakes use pkgs.rig
+      flake.overlays.default = final: _prev: {
+        rig = inputs.self.packages.${final.stdenv.hostPlatform.system}.rig;
+      };
+
       perSystem =
         { pkgs, self', ... }:
         let
