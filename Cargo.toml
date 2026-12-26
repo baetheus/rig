@@ -1,0 +1,17 @@
+[package]
+name = "harness"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+diffy = "0.5.2"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+serde_json = "1"
+termimad = "0.35.5"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
