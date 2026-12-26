@@ -27,7 +27,8 @@ rig "Summarize this project"
 
 - A Unix-like OS
 - Stable Rust
-- A C compiler (for `ring`, used for TLS)
+- An x86-64 CPU with AVX2 (most since 2014), or an AArch64 CPU with the AES, SHA2 and PMULL extensions (not a Raspberry Pi 4 or older). TLS uses [`graviola`](https://crates.io/crates/graviola), which requires them
+- A linker. No C code is compiled, but Rust links with the system's `cc` by default
 
 You don't need the `git` command, and your project doesn't need to be a Git repository.
 

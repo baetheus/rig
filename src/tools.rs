@@ -338,17 +338,22 @@ fn get_url(env: &mut Env, a: &Value) -> Result<Reply> {
         "http(s) only"
     );
     // No redirects: the user approved this URL, not wherever it points.
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(limits.url_timeout_secs as u64))
-        .build();
-    let res = agent.get(url).call()?;
-    if (300..400).contains(&res.status()) {
-        let out = format!("redirect to {}", res.header("location").unwrap_or("?"));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        // Environment variables are not read.
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(limits.url_timeout_secs as u64)))
+        .build()
+        .into();
+    let mut res = agent.get(url).call()?;
+    if res.status().is_redirection() {
+        let location = res.headers().get("location").and_then(|v| v.to_str().ok());
+        let out = format!("redirect to {}", location.unwrap_or("?"));
         return Ok((out, false));
     }
     let mut buf = Vec::new();
-    res.into_reader()
+    res.body_mut()
+        .as_reader()
         .take(limits.output_bytes as u64 + 1)
         .read_to_end(&mut buf)?;
     let out = cap(

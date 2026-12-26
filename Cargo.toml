@@ -12,9 +12,11 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
+rustls-graviola = "0.4"
 serde_json = "1"
 toml = "0.8"
-ureq = { version = "2", features = ["json"] }
+# No bundled crypto provider: main installs graviola, which needs no C compiler.
+ureq = { version = "3.6", default-features = false, features = ["gzip", "json", "rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

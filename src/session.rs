@@ -7,7 +7,6 @@ use crate::{
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    error::Error,
     io::{self, Read, Write},
     path::PathBuf,
     time::{Duration, Instant},
@@ -18,16 +17,16 @@ const UNATTENDED: &str = "This session is unattended: no one can answer question
     so make reasonable assumptions, and get_url is denied. The first successful save \
     prints the patch and ends the session, so include every change in it.";
 
-/// Whether an error, or anything that caused it, is an I/O timeout.
-fn timed_out(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |&e| e.source()).any(|e| {
-        e.downcast_ref::<io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
-        })
-    })
+/// Whether a request failed because of a timeout.
+fn timed_out(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(e) => matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
 }
 
 pub struct Session {
@@ -57,10 +56,19 @@ impl Session {
         Self {
             perms: perms::Perms::default(),
             // Responses aren't streamed, so allow a long silence before giving up.
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(limits.connect_timeout_secs as u64))
-                .timeout_read(Duration::from_secs(limits.response_timeout_secs as u64))
-                .build(),
+            agent: ureq::Agent::config_builder()
+                // Environment variables are not read.
+                .proxy(None)
+                // Keep error responses, so their body can be shown.
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(
+                    limits.connect_timeout_secs as u64,
+                )))
+                .timeout_per_read(Some(Duration::from_secs(
+                    limits.response_timeout_secs as u64,
+                )))
+                .build()
+                .into(),
             history: vec![json!({"role": "system", "content": system})],
             base: gateway.base_url.unwrap_or_default(),
             key: gateway.api_key.unwrap_or_default(),
@@ -99,10 +107,6 @@ impl Session {
     /// Request the next message, offering to retry failures that may pass.
     fn request(&self, round: usize) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
-        let mut req = self.agent.post(&url);
-        if !self.key.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", self.key));
-        }
         let mut body =
             json!({"model": self.model, "messages": self.history,
                 "tools": tools::schema(self.unattended)});
@@ -111,28 +115,33 @@ impl Session {
             let id = tools::content_hash(&self.root.display().to_string());
             body["prompt_cache_key"] = json!(format!("rig-{id:016x}"));
         }
-        let failed = |e: &(dyn Error + 'static)| {
+        let failed = |e: &ureq::Error| {
             (format!("request to {} failed: {e}", self.base), timed_out(e))
         };
         let (started, bytes) = loop {
             let started = Instant::now();
             // What went wrong, and whether sending again could help.
-            let (failure, transient) = match req.clone().send_json(&body) {
-                Ok(r) => {
+            let mut req = self.agent.post(&url);
+            if !self.key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", self.key));
+            }
+            let (failure, transient) = match req.send_json(&body) {
+                Ok(mut r) => {
+                    let code = r.status().as_u16();
                     // Read first, so a timeout isn't reported as invalid JSON.
                     let mut bytes = Vec::new();
-                    let read = r.into_reader().read_to_end(&mut bytes);
+                    let read = r.body_mut().as_reader().read_to_end(&mut bytes);
                     match read {
+                        _ if code >= 400 => {
+                            let body = String::from_utf8_lossy(&bytes);
+                            let failure = ui::api_error(code, &body, self.limits.error_chars);
+                            (failure, code == 429 || code >= 500)
+                        }
                         Ok(_) => break (started, bytes),
-                        Err(e) => failed(&e),
+                        Err(e) => failed(&e.into()),
                     }
                 }
-                Err(ureq::Error::Status(code, r)) => {
-                    let body = r.into_string().unwrap_or_default();
-                    let failure = ui::api_error(code, &body, self.limits.error_chars);
-                    (failure, code == 429 || code >= 500)
-                }
-                Err(ureq::Error::Transport(e)) => failed(&e),
+                Err(e) => failed(&e),
             };
             let retry = transient
                 && !self.unattended
@@ -269,8 +278,12 @@ mod tests {
 
     #[test]
     fn only_timeouts_can_be_retried() {
-        assert!(timed_out(&io::Error::from(io::ErrorKind::TimedOut)));
-        assert!(timed_out(&io::Error::from(io::ErrorKind::WouldBlock)));
-        assert!(!timed_out(&io::Error::from(io::ErrorKind::ConnectionReset)));
+        let io = |kind| ureq::Error::from(io::Error::from(kind));
+        assert!(timed_out(&io(io::ErrorKind::TimedOut)));
+        assert!(timed_out(&io(io::ErrorKind::WouldBlock)));
+        assert!(!timed_out(&io(io::ErrorKind::ConnectionReset)));
+        // A timeout while reading the body arrives wrapped in an I/O error.
+        let wrapped = ureq::Error::Timeout(ureq::Timeout::PerRead).into_io();
+        assert!(timed_out(&wrapped.into()));
     }
 }

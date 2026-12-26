@@ -9,6 +9,8 @@ use session::Session;
 use std::{env, io::{self, IsTerminal, Read}};
 
 fn main() -> Result<()> {
+    // Fails only if a provider is already installed, and nothing else installs one.
+    let _ = rustls_graviola::default_provider().install_default();
     let piped = !io::stdin().is_terminal();
     // Checked before the config is loaded, so help needs no setup.
     if env::args_os().len() <= 1 && !piped {
