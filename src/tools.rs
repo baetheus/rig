@@ -21,83 +21,67 @@ pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", 
 
 /// The tools offered to the model. No one can be asked in unattended mode.
 pub fn schema(unattended: bool) -> Value {
-    let s = json!({"type": "string"});
-    let n = json!({"type": "integer", "minimum": 0});
-    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
-        json!({"type": "function", "function": {
-        "name": name, "description": desc,
-        "parameters": {"type": "object", "properties": props, "required": req}}})
-    };
-    let object = |props: Value, req: &[&str]| {
-        json!({"type": "object", "properties": props, "required": req,
-            "additionalProperties": false})
-    };
-    let kind = |name: &str| json!({"type": "string", "enum": [name]});
-    let edit = object(json!({"old": s, "new": s}), &["old", "new"]);
-    let change = json!({"anyOf": [
-        object(
-            json!({"type": kind("create"), "path": s, "content": s}),
-            &["type", "path", "content"]
-        ),
-        object(json!({"type": kind("remove"), "path": s}), &["type", "path"]),
-        object(
-            json!({"type": kind("modify"), "path": s,
-                "rename": {"type": "string", "description": "New path, to move the file"},
-                "edits": {"type": "array", "items": edit}}),
-            &["type", "path"]
-        ),
-    ]});
-    let mut tools = json!([
-        f(
-            "search",
-            "Regex search of files, respecting .gitignore",
-            json!({"pattern": s, "path": s, "before": n, "after": n}),
-            &["pattern"]
-        ),
-        f(
-            "list_tree",
-            "List files, respecting .gitignore",
-            json!({"path": s}),
-            &[]
-        ),
-        f(
-            "read",
-            "Read a file with line numbers; start/end are 1-based, inclusive",
-            json!({"path": s, "start": n, "end": n}),
-            &["path"]
-        ),
-        f("get_url", "HTTP GET a URL", json!({"url": s}), &["url"]),
-        f(
-            "save",
-            "Save changes as a patchfile in .patches/ and ask the user to apply it. \
-             If the user applies it, the program exits, so include \
-             every change in one call and say anything the user needs to know before it. \
-             Use one change per file: create a new file, remove a file, or modify one \
-             with edits, a rename or both. Edits apply in order, and each old must \
-             match exactly once",
-            json!({"subject": {"type": "string", "description": "Describes the changes being made"},
-            "changes": {"type": "array", "items": change}}),
-            &["subject", "changes"]
-        ),
-        f(
-            "ask",
-            "Ask the user questions and get their answers. Put every open question in one call",
-            json!({"questions": {"type": "array", "items": s}}),
-            &["questions"]
-        ),
-    ]);
-    if let Some(list) = tools.as_array_mut() {
-        list.retain(|t| !(unattended && t["function"]["name"] == "ask"));
+    let mut tools = vec![
+        search_schema(),
+        list_tree_schema(),
+        read_schema(),
+        get_url_schema(),
+        save_schema(),
+    ];
+    if !unattended {
+        tools.push(ask_schema());
     }
-    tools
+    Value::Array(tools)
 }
 
-pub fn questions(a: &Value, max: usize) -> Result<Vec<String>> {
-    let list = a["questions"].as_array().context("missing 'questions'")?;
-    ensure!((1..=max).contains(&list.len()), "ask 1 to {max} questions");
-    list.iter()
-        .map(|q| q.as_str().map(String::from).context("questions must be strings"))
-        .collect()
+/// What tool calls work with.
+pub struct Env<'a> {
+    pub root: &'a Path,
+    pub model: &'a str,
+    pub limits: &'a Limits,
+    /// The user's answers to all `ask` questions, in order.
+    pub answers: &'a mut dyn Iterator<Item = String>,
+    /// Asks what to do with a proposed patch.
+    pub choose: &'a mut dyn FnMut(&str) -> Choice,
+}
+
+/// The result for the model, and whether rig is done.
+type Reply = (String, bool);
+
+/// Route a tool call to its tool.
+pub fn run(env: &mut Env, name: &str, a: &Value) -> Result<Reply> {
+    match name {
+        "search" => search(env, a),
+        "list_tree" => list_tree(env, a),
+        "read" => read(env, a),
+        "get_url" => get_url(env, a),
+        "save" => save(env, a),
+        "ask" => ask(env, a),
+        _ => bail!("unknown tool"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// The definition of one tool, as the API expects it.
+fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required}}})
+}
+
+fn string_type() -> Value {
+    json!({"type": "string"})
+}
+
+fn count_type() -> Value {
+    json!({"type": "integer", "minimum": 0})
+}
+
+fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
+    a[k].as_str().with_context(|| format!("missing '{k}'"))
 }
 
 /// Resolve a path, refusing anything (including symlinks) that leaves root.
@@ -129,25 +113,13 @@ fn resolve(root: &Path, p: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// The normalized, project-relative name of a file that may be patched.
-fn patch_key(root: &Path, path: &str) -> Result<String> {
-    let full = resolve(root, path)?;
-    let relative = full.strip_prefix(root)?;
-    // Hooks and config in .git can run commands.
-    ensure!(
-        !relative
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
-        "writing inside .git is not allowed"
-    );
-    let key = relative
-        .to_str()
-        .context("non-UTF-8 path")?;
-    ensure!(
-        !key.chars().any(|c| c.is_control() || c == '"' || c == '\\'),
-        "unsupported path"
-    );
-    Ok(key.to_string())
+/// The optional 'path' argument, defaulting to the whole project.
+fn dir_arg(root: &Path, a: &Value) -> Result<PathBuf> {
+    resolve(root, a["path"].as_str().unwrap_or("."))
+}
+
+fn relative(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).display().to_string()
 }
 
 fn walk(dir: &Path) -> Walk {
@@ -169,8 +141,23 @@ fn cap(mut s: String, max: usize) -> String {
     s
 }
 
-fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
-    a[k].as_str().with_context(|| format!("missing '{k}'"))
+/// Names patchfiles and cache keys. It is not a security measure.
+pub fn content_hash(text: &str) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+}
+
+// ---------------------------------------------------------------------------
+// search
+// ---------------------------------------------------------------------------
+
+fn search_schema() -> Value {
+    let (s, n) = (string_type(), count_type());
+    function(
+        "search",
+        "Regex search of files, respecting .gitignore",
+        json!({"pattern": s, "path": s, "before": n, "after": n}),
+        &["pattern"],
+    )
 }
 
 struct Hits<'a> {
@@ -205,131 +192,260 @@ impl Sink for Hits<'_> {
     }
 }
 
-/// Run a read-only tool.
-pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String> {
-    let dir = || resolve(root, a["path"].as_str().unwrap_or("."));
-    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
-    match name {
-        "search" => {
-            let matcher = RegexMatcher::new_line_matcher(str_arg(a, "pattern")?)?;
-            let ctx = |k| {
-                let lines = a[k].as_u64().unwrap_or(0);
-                lines.min(limits.search_context_lines as u64) as usize
-            };
-            let mut searcher = SearcherBuilder::new()
-                .before_context(ctx("before"))
-                .after_context(ctx("after"))
-                .binary_detection(BinaryDetection::quit(0))
-                .build();
-            let mut out = String::new();
-            for e in walk(&dir()?)
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            {
-                let sink = Hits {
-                    file: rel(e.path()),
-                    out: &mut out,
-                    limits,
-                };
-                searcher.search_path(&matcher, e.path(), sink).ok();
-                if out.len() >= limits.output_bytes {
-                    break;
-                }
-            }
-            Ok(if out.is_empty() {
-                "no matches".into()
+fn search(env: &mut Env, a: &Value) -> Result<Reply> {
+    let limits = env.limits;
+    let matcher = RegexMatcher::new_line_matcher(str_arg(a, "pattern")?)?;
+    let ctx = |k| {
+        let lines = a[k].as_u64().unwrap_or(0);
+        lines.min(limits.search_context_lines as u64) as usize
+    };
+    let mut searcher = SearcherBuilder::new()
+        .before_context(ctx("before"))
+        .after_context(ctx("after"))
+        .binary_detection(BinaryDetection::quit(0))
+        .build();
+    let mut out = String::new();
+    for e in walk(&dir_arg(env.root, a)?)
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+    {
+        let sink = Hits {
+            file: relative(env.root, e.path()),
+            out: &mut out,
+            limits,
+        };
+        searcher.search_path(&matcher, e.path(), sink).ok();
+        if out.len() >= limits.output_bytes {
+            break;
+        }
+    }
+    let out = if out.is_empty() {
+        "no matches".into()
+    } else {
+        cap(out, limits.output_bytes)
+    };
+    Ok((out, false))
+}
+
+// ---------------------------------------------------------------------------
+// list_tree
+// ---------------------------------------------------------------------------
+
+fn list_tree_schema() -> Value {
+    function(
+        "list_tree",
+        "List files, respecting .gitignore",
+        json!({"path": string_type()}),
+        &[],
+    )
+}
+
+fn list_tree(env: &mut Env, a: &Value) -> Result<Reply> {
+    // Leave out the directory itself, but not a file that was asked for.
+    let mut items = walk(&dir_arg(env.root, a)?)
+        .flatten()
+        .filter(|e| e.depth() > 0 || e.file_type().is_some_and(|t| !t.is_dir()));
+    let mut out: String = items
+        .by_ref()
+        .take(env.limits.list_entries)
+        .map(|e| {
+            let slash = if e.file_type().is_some_and(|t| t.is_dir()) {
+                "/"
             } else {
-                cap(out, limits.output_bytes)
-            })
-        }
-        "list_tree" => {
-            // Leave out the directory itself, but not a file that was asked for.
-            let mut items = walk(&dir()?)
-                .flatten()
-                .filter(|e| e.depth() > 0 || e.file_type().is_some_and(|t| !t.is_dir()));
-            let mut out: String = items
-                .by_ref()
-                .take(limits.list_entries)
-                .map(|e| {
-                    let slash = if e.file_type().is_some_and(|t| t.is_dir()) {
-                        "/"
-                    } else {
-                        ""
-                    };
-                    format!("{}{slash}\n", rel(e.path()))
-                })
-                .collect();
-            if items.next().is_some() {
-                out.push_str("[truncated]\n");
-            }
-            Ok(cap(out, limits.output_bytes))
-        }
-        "read" => {
-            let path = resolve(root, str_arg(a, "path")?)?;
-            let meta = fs::metadata(&path)?;
-            ensure!(
-                meta.is_file() && meta.len() < limits.read_file_bytes as u64,
-                "not a regular file under {} bytes",
-                limits.read_file_bytes
-            );
-            let text = fs::read_to_string(path)?;
-            let total = text.lines().count();
-            let start = a["start"].as_u64().unwrap_or(1).max(1) as usize;
-            let end = (a["end"].as_u64().map_or(total, |e| e as usize))
-                .min(total)
-                .min(start.saturating_add(limits.read_lines - 1));
-            if start > end {
-                return Ok(format!("[no lines in that range; the file has {total}]"));
-            }
-            let mut out = String::new();
-            let mut last = start - 1;
-            for l in text.lines().take(end).skip(start - 1) {
-                let shown: String = l.chars().take(limits.read_line_chars).collect();
-                let line = format!("{:>5}\t{shown}\n", last + 1);
-                if out.len() + line.len() > limits.output_bytes {
-                    // Stop at a whole line, unless not even one fits.
-                    if out.is_empty() {
-                        out = cap(line, limits.output_bytes) + "\n";
-                        last += 1;
-                    }
-                    break;
-                }
-                out.push_str(&line);
+                ""
+            };
+            format!("{}{slash}\n", relative(env.root, e.path()))
+        })
+        .collect();
+    if items.next().is_some() {
+        out.push_str("[truncated]\n");
+    }
+    Ok((cap(out, env.limits.output_bytes), false))
+}
+
+// ---------------------------------------------------------------------------
+// read
+// ---------------------------------------------------------------------------
+
+fn read_schema() -> Value {
+    let (s, n) = (string_type(), count_type());
+    function(
+        "read",
+        "Read a file with line numbers; start/end are 1-based, inclusive",
+        json!({"path": s, "start": n, "end": n}),
+        &["path"],
+    )
+}
+
+fn read(env: &mut Env, a: &Value) -> Result<Reply> {
+    let limits = env.limits;
+    let path = resolve(env.root, str_arg(a, "path")?)?;
+    let meta = fs::metadata(&path)?;
+    ensure!(
+        meta.is_file() && meta.len() < limits.read_file_bytes as u64,
+        "not a regular file under {} bytes",
+        limits.read_file_bytes
+    );
+    let text = fs::read_to_string(path)?;
+    let total = text.lines().count();
+    let start = a["start"].as_u64().unwrap_or(1).max(1) as usize;
+    let end = (a["end"].as_u64().map_or(total, |e| e as usize))
+        .min(total)
+        .min(start.saturating_add(limits.read_lines - 1));
+    if start > end {
+        let out = format!("[no lines in that range; the file has {total}]");
+        return Ok((out, false));
+    }
+    let mut out = String::new();
+    let mut last = start - 1;
+    for l in text.lines().take(end).skip(start - 1) {
+        let shown: String = l.chars().take(limits.read_line_chars).collect();
+        let line = format!("{:>5}\t{shown}\n", last + 1);
+        if out.len() + line.len() > limits.output_bytes {
+            // Stop at a whole line, unless not even one fits.
+            if out.is_empty() {
+                out = cap(line, limits.output_bytes) + "\n";
                 last += 1;
             }
-            // Added after capping, so the file's length is never cut off.
-            out.push_str(&format!("[lines {start}-{last} of {total}]"));
-            Ok(out)
+            break;
         }
-        "get_url" => {
-            let url = str_arg(a, "url")?;
-            ensure!(
-                url.starts_with("http://") || url.starts_with("https://"),
-                "http(s) only"
-            );
-            // No redirects: the user approved this URL, not wherever it points.
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(Duration::from_secs(limits.url_timeout_secs as u64))
-                .build();
-            let res = agent.get(url).call()?;
-            if (300..400).contains(&res.status()) {
-                return Ok(format!(
-                    "redirect to {}",
-                    res.header("location").unwrap_or("?")
-                ));
-            }
-            let mut buf = Vec::new();
-            res.into_reader()
-                .take(limits.output_bytes as u64 + 1)
-                .read_to_end(&mut buf)?;
-            Ok(cap(
-                String::from_utf8_lossy(&buf).into_owned(),
-                limits.output_bytes,
-            ))
-        }
-        _ => bail!("unknown tool"),
+        out.push_str(&line);
+        last += 1;
     }
+    // Added after capping, so the file's length is never cut off.
+    out.push_str(&format!("[lines {start}-{last} of {total}]"));
+    Ok((out, false))
+}
+
+// ---------------------------------------------------------------------------
+// get_url
+// ---------------------------------------------------------------------------
+
+fn get_url_schema() -> Value {
+    function(
+        "get_url",
+        "HTTP GET a URL",
+        json!({"url": string_type()}),
+        &["url"],
+    )
+}
+
+fn get_url(env: &mut Env, a: &Value) -> Result<Reply> {
+    let limits = env.limits;
+    let url = str_arg(a, "url")?;
+    ensure!(
+        url.starts_with("http://") || url.starts_with("https://"),
+        "http(s) only"
+    );
+    // No redirects: the user approved this URL, not wherever it points.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(limits.url_timeout_secs as u64))
+        .build();
+    let res = agent.get(url).call()?;
+    if (300..400).contains(&res.status()) {
+        let out = format!("redirect to {}", res.header("location").unwrap_or("?"));
+        return Ok((out, false));
+    }
+    let mut buf = Vec::new();
+    res.into_reader()
+        .take(limits.output_bytes as u64 + 1)
+        .read_to_end(&mut buf)?;
+    let out = cap(
+        String::from_utf8_lossy(&buf).into_owned(),
+        limits.output_bytes,
+    );
+    Ok((out, false))
+}
+
+// ---------------------------------------------------------------------------
+// ask
+// ---------------------------------------------------------------------------
+
+fn ask_schema() -> Value {
+    function(
+        "ask",
+        "Ask the user questions and get their answers. Put every open question in one call",
+        json!({"questions": {"type": "array", "items": string_type()}}),
+        &["questions"],
+    )
+}
+
+/// The questions of one call. Also used to gather them all before any tool runs.
+pub fn questions(a: &Value, max: usize) -> Result<Vec<String>> {
+    let list = a["questions"].as_array().context("missing 'questions'")?;
+    ensure!((1..=max).contains(&list.len()), "ask 1 to {max} questions");
+    list.iter()
+        .map(|q| q.as_str().map(String::from).context("questions must be strings"))
+        .collect()
+}
+
+/// The user has already answered, so pair each question with its answer.
+fn ask(env: &mut Env, a: &Value) -> Result<Reply> {
+    let pairs: Vec<String> = questions(a, env.limits.questions)?
+        .iter()
+        .zip(&mut *env.answers)
+        .map(|(q, a)| format!("Q: {q}\nA: {a}"))
+        .collect();
+    Ok((pairs.join("\n\n"), false))
+}
+
+// ---------------------------------------------------------------------------
+// save
+// ---------------------------------------------------------------------------
+
+fn save_schema() -> Value {
+    let s = string_type();
+    let object = |props: Value, req: &[&str]| {
+        json!({"type": "object", "properties": props, "required": req,
+            "additionalProperties": false})
+    };
+    let kind = |name: &str| json!({"type": "string", "enum": [name]});
+    let edit = object(json!({"old": s, "new": s}), &["old", "new"]);
+    let change = json!({"anyOf": [
+        object(
+            json!({"type": kind("create"), "path": s, "content": s}),
+            &["type", "path", "content"]
+        ),
+        object(json!({"type": kind("remove"), "path": s}), &["type", "path"]),
+        object(
+            json!({"type": kind("modify"), "path": s,
+                "rename": {"type": "string", "description": "New path, to move the file"},
+                "edits": {"type": "array", "items": edit}}),
+            &["type", "path"]
+        ),
+    ]});
+    function(
+        "save",
+        "Save changes as a patchfile in .patches/ and ask the user to apply it. \
+         If the user applies it, the program exits, so include \
+         every change in one call and say anything the user needs to know before it. \
+         Use one change per file: create a new file, remove a file, or modify one \
+         with edits, a rename or both. Edits apply in order, and each old must \
+         match exactly once",
+        json!({"subject": {"type": "string", "description": "Describes the changes being made"},
+            "changes": {"type": "array", "items": change}}),
+        &["subject", "changes"],
+    )
+}
+
+/// The normalized, project-relative name of a file that may be patched.
+fn patch_key(root: &Path, path: &str) -> Result<String> {
+    let full = resolve(root, path)?;
+    let relative = full.strip_prefix(root)?;
+    // Hooks and config in .git can run commands.
+    ensure!(
+        !relative
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
+        "writing inside .git is not allowed"
+    );
+    let key = relative.to_str().context("non-UTF-8 path")?;
+    ensure!(
+        !key.chars().any(|c| c.is_control() || c == '"' || c == '\\'),
+        "unsupported path"
+    );
+    Ok(key.to_string())
 }
 
 /// A change as the model asks for it.
@@ -492,11 +608,6 @@ fn clean_subject(subject: &str) -> String {
     out
 }
 
-/// Names patchfiles and cache keys. It is not a security measure.
-pub fn content_hash(text: &str) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
-}
-
 /// Write a patchfile to .patches/<date>-<hash>.patchfile and return its name.
 fn store(root: &Path, patch: &str) -> Result<String> {
     fs::create_dir_all(resolve(root, ".patches")?)?;
@@ -544,20 +655,16 @@ pub fn choose(patch: &str) -> Choice {
     }
 }
 
-/// Build and check a patch, then do what the user chooses. Returns the result
-/// for the model, and whether rig is done: the patch was applied or printed.
-pub fn save(
-    root: &Path,
-    model: &str,
-    a: &Value,
-    choose: impl FnOnce(&str) -> Choice,
-) -> Result<(String, bool)> {
+/// Build and check a patch, then do what the user chooses. rig is done if the
+/// patch was applied or printed.
+fn save(env: &mut Env, a: &Value) -> Result<Reply> {
+    let root = env.root;
     let subject = clean_subject(str_arg(a, "subject")?);
     ensure!(!subject.is_empty(), "'subject' is empty");
     let changes = plan(root, a)?;
-    let model = model.replace(char::is_control, "");
+    let model = env.model.replace(char::is_control, "");
     let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{}", render(&changes));
-    let result = match choose(&patch) {
+    let result = match (env.choose)(&patch) {
         Choice::Apply => {
             apply(root, &changes).context("could not apply the patch")?;
             eprintln!("Patch applied.");
@@ -702,6 +809,28 @@ mod tests {
     use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
     use std::os::unix::fs::PermissionsExt;
 
+    fn call(
+        root: &Path,
+        name: &str,
+        args: &Value,
+        limits: &Limits,
+        mut choose: impl FnMut(&str) -> Choice,
+    ) -> Reply {
+        let mut answers = std::iter::empty();
+        let mut env = Env {
+            root,
+            model: "m",
+            limits,
+            answers: &mut answers,
+            choose: &mut choose,
+        };
+        run(&mut env, name, args).unwrap()
+    }
+
+    fn propose(root: &Path, args: &Value, choose: impl FnMut(&str) -> Choice) -> Reply {
+        call(root, "save", args, &Limits::default(), choose)
+    }
+
     fn modify(orig: &str, new: &str, rename: Option<&str>) -> Change {
         Change::Modify {
             orig: orig.into(),
@@ -808,13 +937,16 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         fs::write(root.join("f"), "a\nb\nc\n").unwrap();
         let limits = Limits { output_bytes: 20, ..Limits::default() };
-        let read = |args: Value| run(&root, "read", &args, &limits).unwrap();
+        let run_tool = |name: &str, args: Value| {
+            call(&root, name, &args, &limits, |_| unreachable!()).0
+        };
+        let read = |args: Value| run_tool("read", args);
         assert_eq!(read(json!({"path": "f"})), "    1\ta\n    2\tb\n[lines 1-2 of 3]");
         assert_eq!(
             read(json!({"path": "f", "start": 10})),
             "[no lines in that range; the file has 3]"
         );
-        let listed = run(&root, "list_tree", &json!({"path": "f"}), &limits).unwrap();
+        let listed = run_tool("list_tree", json!({"path": "f"}));
         assert_eq!(listed, "f\n");
     }
 
@@ -843,14 +975,14 @@ mod tests {
             {"type": "modify", "path": "tool", "rename": "bin/tool"},
         ]});
         let mut shown = String::new();
-        let rejected = save(&root, "m", &args, |_| Choice::Reject("no".into())).unwrap();
+        let rejected = propose(&root, &args, |_| Choice::Reject("no".into()));
         assert_eq!(rejected, ("User rejected the patch: no".into(), false));
         assert!(!root.join(".patches").exists());
-        let saved = save(&root, "m", &args, |p| {
+        let saved = propose(&root, &args, |p| {
             shown = p.into();
             Choice::Save
         });
-        assert!(!saved.unwrap().1);
+        assert!(!saved.1);
         assert_eq!(fs::read_to_string(root.join("a b.sh")).unwrap(), "one\ntwo");
         let stored = fs::read_dir(root.join(".patches"))
             .unwrap()
@@ -860,7 +992,7 @@ mod tests {
             .path();
         assert_eq!(fs::read_to_string(stored).unwrap(), shown);
         assert!(shown.starts_with("Subject: Update\nOrigin: rig:m\n\ndiff --git "));
-        assert!(save(&root, "m", &args, |_| Choice::Apply).unwrap().1);
+        assert!(propose(&root, &args, |_| Choice::Apply).1);
         assert_eq!(
             fs::read_to_string(root.join("a b.sh")).unwrap(),
             "one\nthree"

@@ -206,22 +206,34 @@ impl Session {
             .collect();
         let mut answers = ui::ask(&questions).into_iter();
 
+        let mut choose = |patch: &str| {
+            if let Some(text) = text.take() {
+                ui::response(text);
+            }
+            if self.unattended {
+                tools::Choice::Print
+            } else {
+                tools::choose(patch)
+            }
+        };
+        let mut env = tools::Env {
+            root: &self.root,
+            model: &self.model,
+            limits: &self.limits,
+            answers: &mut answers,
+            choose: &mut choose,
+        };
+
         let results = calls
             .iter()
             .zip(parsed)
             .map(|(call, parsed)| {
                 let out = parsed
                     .and_then(|(name, args)| {
-                        if name == "ask" {
-                            let pairs: Vec<String> = tools::questions(&args, self.limits.questions)?
-                                .iter()
-                                .zip(answers.by_ref())
-                                .map(|(q, a)| format!("Q: {q}\nA: {a}"))
-                                .collect();
-                            return Ok(pairs.join("\n\n"));
-                        }
-                        // save has no permission prompt: the choice about the patch is it.
-                        let allowed = name == "save" || decisions.next().unwrap_or(false);
+                        // ask and save have no permission prompt: answering the
+                        // questions, or choosing what to do with the patch, is it.
+                        let allowed = matches!(name, "ask" | "save")
+                            || decisions.next().unwrap_or(false);
                         if !allowed {
                             return Ok(if self.unattended {
                                 "Permission denied in unattended mode.".into()
@@ -229,25 +241,12 @@ impl Session {
                                 "Permission denied by user.".into()
                             });
                         }
-                        if name == "save" {
-                            let (out, done) =
-                                tools::save(&self.root, &self.model, &args, |patch| {
-                                    if let Some(text) = text.take() {
-                                        ui::response(text);
-                                    }
-                                    if self.unattended {
-                                        tools::Choice::Print
-                                    } else {
-                                        tools::choose(patch)
-                                    }
-                                })?;
-                            if done {
-                                io::stdout().flush().ok();
-                                std::process::exit(0);
-                            }
-                            return Ok(out);
+                        let (out, done) = tools::run(&mut env, name, &args)?;
+                        if done {
+                            io::stdout().flush().ok();
+                            std::process::exit(0);
                         }
-                        tools::run(&self.root, name, &args, &self.limits)
+                        Ok(out)
                     })
                     .unwrap_or_else(|e| {
                         ui::error(&format!("tool failed: {e:#}"));
