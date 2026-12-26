@@ -23,7 +23,8 @@ use std::{
 };
 
 /// The system prompt, unless the config file sets another.
-const SYSTEM: &str = "You are a terse assistant. Paths are relative to the project root. \
+const SYSTEM: &str = "You are a terse coding assistant. Keep replies brief, but be thorough when \
+    investigating, and always state assumptions and risks. Paths are relative to the project root. \
     To change files, call save with a subject and the changes. If the user accepts and applies it, \
     the program exits. \
     Each round of tool calls costs the user a review, so request every call you can \
