@@ -77,6 +77,7 @@ launch in. Flags take priority.
 | Key | Description |
 | --- | --- |
 | `system_prompt` | Optional; replaces the built-in system prompt. Goes before the tables |
+| `hidden_files` | Optional; [files to hide](#hidden-files) from the tools. Goes before the tables |
 | `[gateway]` `model` | Required unless `--model` is given |
 | `[gateway]` `base_url` | Required unless `--base-url` is given |
 | `[gateway]` `api_key` | Optional; set it if your provider needs one |
@@ -86,6 +87,7 @@ Empty strings count as unset. Here is every option with its default:
 
 ```toml
 # system_prompt = "..."
+hidden_files = [".rig.toml", ".env", ".env.*"]
 
 [gateway]
 model = ""     # required
@@ -114,6 +116,30 @@ in the file's `[gateway]` table.
 
 Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 
+### Hidden files
+
+`search`, `read` and `list_tree` act as if files matching `hidden_files` don't
+exist, and `save` refuses to change them. Entries are file names or globs, with
+`.gitignore` syntax, matched ignoring case:
+
+| Entry | Hides |
+| --- | --- |
+| `.env` | Files and directories named `.env`, at any depth |
+| `*.pem` | Anything ending in `.pem`, at any depth |
+| `secrets/` | Directories named `secrets` and everything in them |
+| `/token` or `config/token` | That path only, from the launch directory |
+| `!.env.example` | Nothing; shows a file that an earlier entry hid |
+
+As in `.gitignore`, `!` can't show a file inside a hidden directory. Symlinks
+that lead to hidden files are hidden too.
+
+Setting `hidden_files` **replaces** the default list, so keep the default
+entries unless you mean to expose them. For example:
+
+```toml
+hidden_files = [".rig.toml", ".env", ".env.*", "*.pem", "secrets/"]
+```
+
 ## Tools
 
 | Tool | What it does | Permission |
@@ -125,7 +151,8 @@ Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 | `get_url` | Fetch an `http(s)` URL | every call |
 | `ask` | Ask you a list of questions | none needed |
 
-`search` and `list_tree` respect `.gitignore` and skip hidden files.
+`search` and `list_tree` respect `.gitignore` and skip dotfiles. No file tool
+sees [hidden files](#hidden-files).
 
 ## Permissions
 
@@ -152,14 +179,16 @@ Add `.patches/` to your project's `.gitignore`.
 ## Security notes
 
 - File contents and tool results you allow are sent to your API provider.
-- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are
-  not protected**, so take care before allowing `read` or `search`. Repeats of
-an allowed call run without asking, and see the contents as they are then.
+- File tools can't see [hidden files](#hidden-files), by default `.rig.toml`,
+  `.env` and `.env.*`. **Other secret files are not protected** unless you add
+  them, so take care before allowing `read` or `search`. Repeats of an allowed
+  call run without asking, and see the contents as they are then.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a
   service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
-- A project's `.rig.toml` can replace the system prompt, so check it in projects
-  you don't trust.
+- A project's `.rig.toml` can replace the system prompt and `hidden_files`,
+  which can expose `.env` or the config file itself, so check it in projects you
+  don't trust, especially before using `--unattended`.
 - This is not an OS-level sandbox.
 
 ## Limits

@@ -1,5 +1,6 @@
 //! Every option: its default, its help, and how flags and the config file set it.
 
+use crate::tools::Hidden;
 use anyhow::{anyhow, ensure, Result};
 use clap::{
     builder::{NonEmptyStringValueParser, RangedU64ValueParser},
@@ -10,6 +11,9 @@ use std::{env, ffi::OsString, fs, io};
 
 /// The config file, read from the launch directory.
 pub const FILE: &str = ".rig.toml";
+
+/// What the tools can't see, unless the config file sets another list.
+pub const HIDDEN_FILES: [&str; 3] = [FILE, ".env", ".env.*"];
 
 /// The system prompt, unless the config file sets another.
 const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
@@ -24,6 +28,7 @@ const SYSTEM: &str = "You are a coding assistant. Paths are relative to the proj
 pub struct Config {
     pub gateway: Gateway,
     pub system_prompt: String,
+    pub hidden_files: Hidden,
     pub limits: Limits,
     pub mode: Mode,
 }
@@ -33,6 +38,7 @@ impl Default for Config {
         Self {
             gateway: Gateway::default(),
             system_prompt: SYSTEM.to_string(),
+            hidden_files: Hidden::default(),
             limits: Limits::default(),
             mode: Mode::default(),
         }
@@ -162,7 +168,9 @@ pub struct Cli {
 const NOTES: &str = "
     A base_url from .rig.toml is refused when the API key comes from
     --api-key, which is also visible in shell history and process listings.
-    Tools cannot access .rig.toml or .env files.
+    Tools act as if files matching hidden_files don't exist, and can't change
+    them. It takes .gitignore patterns, ignoring case. Setting it replaces the
+    default: [\".rig.toml\", \".env\", \".env.*\"]
 
 TOOLS (all file access is confined to the current directory):
     search                 Regex search with optional context lines    [asks once]
@@ -216,11 +224,12 @@ fn after_help() -> String {
         })
         .collect();
     let system = row("system_prompt = \"..\"", "Replaces the built-in system prompt");
+    let hidden = row("hidden_files = [\"..\"]", "Files and globs to hide from tools");
     let limits = row("read_lines = 400", "Any limit flag, with _ for -");
     format!(
         "CONFIGURATION:\n    Options are also read from ./{FILE} if it exists. Flags win.\n    \
          model and base_url are required, in the file or as flags.\n\n\
-         {system}\n    [gateway]\n{gateway}\n    [limits]\n{limits}{NOTES}"
+         {system}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}{NOTES}"
     )
 }
 
@@ -233,6 +242,7 @@ pub fn help() -> String {
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     system_prompt: Option<String>,
+    hidden_files: Option<Vec<String>>,
     gateway: Gateway,
     limits: Limits,
 }
@@ -257,6 +267,9 @@ fn parse_file(text: &str) -> Result<Settings> {
         });
         anyhow!("invalid {FILE}{line}: {message}")
     })?;
+    if let Some(patterns) = &settings.hidden_files {
+        Hidden::new(patterns).map_err(|e| anyhow!("invalid {FILE}: hidden_files: {e}"))?;
+    }
     for (name, value) in toml::Table::try_from(settings.limits)? {
         let max = i64::from(u32::MAX);
         ensure!(
@@ -286,6 +299,7 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
     }
     Ok(Settings {
         system_prompt: flags.system_prompt.or(file.system_prompt),
+        hidden_files: file.hidden_files,
         gateway: Gateway {
             model: flag.model.or(saved.model),
             base_url: flag.base_url.or(saved.base_url),
@@ -318,7 +332,7 @@ pub fn load() -> Result<(Config, String)> {
     };
     let cli = parse(&args, &file.limits)?;
     let flags = Settings { gateway: cli.gateway, ..Settings::default() };
-    let Settings { system_prompt, gateway, .. } = merge(flags, file)?;
+    let Settings { system_prompt, hidden_files, gateway, .. } = merge(flags, file)?;
     let mut missing = Vec::new();
     if gateway.model.is_none() { missing.push("model under [gateway] (or --model)"); }
     if gateway.base_url.is_none() { missing.push("base_url under [gateway] (or --base-url)"); }
@@ -329,6 +343,10 @@ pub fn load() -> Result<(Config, String)> {
     let config = Config {
         gateway,
         system_prompt: system_prompt.unwrap_or(defaults.system_prompt),
+        hidden_files: match hidden_files {
+            Some(patterns) => Hidden::new(&patterns)?,
+            None => defaults.hidden_files,
+        },
         limits: cli.limits,
         mode: cli.mode,
     };
@@ -362,7 +380,7 @@ mod tests {
     fn help_lists_every_option() {
         Cli::command().debug_assert();
         let help = help();
-        for text in ["--base-url <URL>", "base_url = \"..\"", "--rounds <N>", "[default: 40]", "--unattended"] {
+        for text in ["--base-url <URL>", "base_url = \"..\"", "--rounds <N>", "[default: 40]", "--unattended", "hidden_files = [\"..\"]"] {
             assert!(help.contains(text), "{text}\n{help}");
         }
     }
@@ -373,6 +391,7 @@ mod tests {
         let example = readme.split("```toml\n").nth(1).and_then(|s| s.split("```").next());
         let settings = parse_file(example.unwrap()).unwrap();
         assert_eq!(settings.system_prompt.as_deref(), Some(SYSTEM));
+        assert_eq!(settings.hidden_files.unwrap(), HIDDEN_FILES);
         let shown: toml::Table = toml::from_str(example.unwrap()).unwrap();
         let defaults = toml::Table::try_from(Limits::default()).unwrap();
         assert_eq!(shown["limits"].as_table(), Some(&defaults));

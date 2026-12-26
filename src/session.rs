@@ -34,6 +34,7 @@ pub struct Session {
     key: String,
     model: String,
     root: PathBuf,
+    hidden: tools::Hidden,
     perms: perms::Perms,
     agent: ureq::Agent,
     history: Vec<Value>,
@@ -47,6 +48,7 @@ impl Session {
         let Config {
             gateway,
             system_prompt: mut system,
+            hidden_files,
             limits,
             mode,
         } = config;
@@ -74,6 +76,7 @@ impl Session {
             key: gateway.api_key.unwrap_or_default(),
             model: gateway.model.unwrap_or_default(),
             root,
+            hidden: hidden_files,
             limits,
             unattended: mode.unattended,
         }
@@ -227,6 +230,7 @@ impl Session {
         };
         let mut env = tools::Env {
             root: &self.root,
+            hidden: &self.hidden,
             model: &self.model,
             limits: &self.limits,
             answers: &mut answers,
