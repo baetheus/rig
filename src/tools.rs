@@ -6,9 +6,10 @@ use diffy::{DiffOptions, PatchFormatter};
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::{Walk, WalkBuilder};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::{self, IsTerminal, Read, Write},
@@ -27,6 +28,25 @@ pub fn schema(unattended: bool) -> Value {
         "name": name, "description": desc,
         "parameters": {"type": "object", "properties": props, "required": req}}})
     };
+    let object = |props: Value, req: &[&str]| {
+        json!({"type": "object", "properties": props, "required": req,
+            "additionalProperties": false})
+    };
+    let kind = |name: &str| json!({"type": "string", "enum": [name]});
+    let edit = object(json!({"old": s, "new": s}), &["old", "new"]);
+    let change = json!({"anyOf": [
+        object(
+            json!({"type": kind("create"), "path": s, "content": s}),
+            &["type", "path", "content"]
+        ),
+        object(json!({"type": kind("remove"), "path": s}), &["type", "path"]),
+        object(
+            json!({"type": kind("modify"), "path": s,
+                "rename": {"type": "string", "description": "New path, to move the file"},
+                "edits": {"type": "array", "items": edit}}),
+            &["type", "path"]
+        ),
+    ]});
     let mut tools = json!([
         f(
             "search",
@@ -52,11 +72,12 @@ pub fn schema(unattended: bool) -> Value {
             "Save changes as a patchfile in .patches/ and ask the user to apply it. \
              If the user applies it, the program exits, so include \
              every change in one call and say anything the user needs to know before it. \
-             Each old must match exactly once; empty old creates a new file",
+             Use one change per file: create a new file, remove a file, or modify one \
+             with edits, a rename or both. Edits apply in order, and each old must \
+             match exactly once",
             json!({"subject": {"type": "string", "description": "Describes the changes being made"},
-            "edits": {"type": "array", "items": {"type": "object",
-            "properties": {"path": s, "old": s, "new": s}, "required": ["path", "old", "new"]}}}),
-            &["subject", "edits"]
+            "changes": {"type": "array", "items": change}}),
+            &["subject", "changes"]
         ),
         f(
             "ask",
@@ -311,52 +332,142 @@ pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String
     }
 }
 
-type Files = BTreeMap<String, (Option<String>, String)>;
+/// A change as the model asks for it.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum Request {
+    Create {
+        path: String,
+        content: String,
+    },
+    Remove {
+        path: String,
+    },
+    Modify {
+        path: String,
+        rename: Option<String>,
+        #[serde(default)]
+        edits: Vec<Edit>,
+    },
+}
 
-/// Work out what the edits would change, without writing anything.
-fn diff_edits(root: &Path, a: &Value) -> Result<Files> {
-    // path -> (original, or None for a new file; edited)
-    let mut files = Files::new();
-    for e in a["edits"].as_array().context("missing 'edits'")? {
-        let (path, old, new) = (str_arg(e, "path")?, str_arg(e, "old")?, str_arg(e, "new")?);
-        let key = patch_key(root, path)?;
-        let full = root.join(&key);
-        if !files.contains_key(&key) {
-            let orig = if full.exists() {
-                Some(fs::read_to_string(&full)?)
-            } else {
-                None
-            };
-            let cur = orig.clone().unwrap_or_default();
-            files.insert(key.clone(), (orig, cur));
-        }
-        let (orig, cur) = files.get_mut(&key).unwrap();
-        if old.is_empty() {
-            ensure!(
-                orig.is_none() && cur.is_empty(),
-                "{path}: empty 'old' is only for new files"
-            );
-            *cur = new.into();
-        } else {
-            // Count overlapping matches too.
-            let hits = cur
-                .char_indices()
-                .filter(|(i, _)| cur[*i..].starts_with(old))
-                .count();
-            ensure!(
-                hits == 1,
-                "{path}: 'old' matched {hits} times, need exactly 1"
-            );
-            *cur = cur.replacen(old, new, 1);
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    old: String,
+    new: String,
+}
+
+/// A checked change to one file.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Create(String),
+    Remove {
+        orig: String,
+        executable: bool,
+    },
+    Modify {
+        orig: String,
+        new: String,
+        rename: Option<String>,
+    },
+}
+
+/// Changes by the path each file has before them.
+type Changes = BTreeMap<String, Change>;
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(_: &Path) -> bool {
+    false
+}
+
+fn read_original(root: &Path, key: &str) -> Result<String> {
+    let text = fs::read_to_string(root.join(key)).with_context(|| format!("cannot read {key}"))?;
+    ensure!(!text.contains('\0'), "{key}: binary content");
+    Ok(text)
+}
+
+/// Removing or renaming through a symlink would act on its target instead.
+fn ensure_not_link(root: &Path, path: &str) -> Result<()> {
+    ensure!(
+        !root.join(path).is_symlink(),
+        "{path}: cannot remove or rename a symlink"
+    );
+    Ok(())
+}
+
+fn apply_edits(path: &str, mut text: String, edits: &[Edit]) -> Result<String> {
+    for Edit { old, new } in edits {
+        ensure!(!old.is_empty(), "{path}: 'old' is empty");
+        // Count overlapping matches too.
+        let hits = text
+            .char_indices()
+            .filter(|(i, _)| text[*i..].starts_with(old.as_str()))
+            .count();
+        ensure!(
+            hits == 1,
+            "{path}: 'old' matched {hits} times, need exactly 1"
+        );
+        text = text.replacen(old.as_str(), new, 1);
     }
-    files.retain(|_, (orig, new)| orig.as_deref() != Some(new.as_str()));
-    ensure!(!files.is_empty(), "no changes");
-    for (path, (orig, new)) in &files {
-        let binary = new.contains('\0') || orig.as_ref().is_some_and(|o| o.contains('\0'));
-        ensure!(!binary, "{path}: binary content");
+    ensure!(!text.contains('\0'), "{path}: binary content");
+    Ok(text)
+}
+
+/// Work out what would change, without writing anything.
+fn plan(root: &Path, a: &Value) -> Result<Changes> {
+    let requests = Vec::<Request>::deserialize(&a["changes"]).context("invalid 'changes'")?;
+    let mut changes = Changes::new();
+    // Every path that is changed or renamed to, so no two changes can collide.
+    let mut taken = BTreeSet::new();
+    for request in requests {
+        let (key, change) = match request {
+            Request::Create { path, content } => {
+                let key = patch_key(root, &path)?;
+                ensure!(!root.join(&key).exists(), "{path}: already exists");
+                ensure!(!content.contains('\0'), "{path}: binary content");
+                (key, Change::Create(content))
+            }
+            Request::Remove { path } => {
+                let key = patch_key(root, &path)?;
+                ensure_not_link(root, &path)?;
+                let orig = read_original(root, &key)?;
+                let executable = executable(&root.join(&key));
+                (key, Change::Remove { orig, executable })
+            }
+            Request::Modify {
+                path,
+                rename,
+                edits,
+            } => {
+                let key = patch_key(root, &path)?;
+                let orig = read_original(root, &key)?;
+                let new = apply_edits(&path, orig.clone(), &edits)?;
+                let rename = match rename {
+                    Some(to) => {
+                        ensure_not_link(root, &path)?;
+                        let to_key = patch_key(root, &to)?;
+                        ensure!(!root.join(&to_key).exists(), "{to}: already exists");
+                        ensure!(taken.insert(to_key.clone()), "{to}: more than one change");
+                        Some(to_key)
+                    }
+                    None => None,
+                };
+                ensure!(rename.is_some() || orig != new, "{path}: no changes");
+                (key, Change::Modify { orig, new, rename })
+            }
+        };
+        ensure!(taken.insert(key.clone()), "{key}: more than one change");
+        changes.insert(key, change);
     }
-    Ok(files)
+    ensure!(!changes.is_empty(), "no changes");
+    Ok(changes)
 }
 
 /// Make the subject a single line that contains no diff syntax markers.
@@ -443,12 +554,12 @@ pub fn save(
 ) -> Result<(String, bool)> {
     let subject = clean_subject(str_arg(a, "subject")?);
     ensure!(!subject.is_empty(), "'subject' is empty");
-    let files = diff_edits(root, a)?;
+    let changes = plan(root, a)?;
     let model = model.replace(char::is_control, "");
-    let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{}", render(&files));
+    let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{}", render(&changes));
     let result = match choose(&patch) {
         Choice::Apply => {
-            apply(root, &files).context("could not apply the patch")?;
+            apply(root, &changes).context("could not apply the patch")?;
             eprintln!("Patch applied.");
             return Ok(("Patch applied.".into(), true));
         }
@@ -473,53 +584,113 @@ pub fn save(
 }
 
 /// Format changes as a git-style patch.
-fn render(files: &Files) -> String {
+fn render(changes: &Changes) -> String {
     let formatter = PatchFormatter::new().suppress_blank_empty(false);
     let mut out = String::new();
-    for (path, (orig, new)) in files {
-        let (from, mode) = match orig {
-            Some(_) => (format!("a/{path}"), ""),
-            None => ("/dev/null".to_string(), "new file mode 100644\n"),
+    for (path, change) in changes {
+        let (mut from, mut to) = (format!("a/{path}"), format!("b/{path}"));
+        let mut target = path;
+        let (header, orig, new) = match change {
+            Change::Create(content) => {
+                from = "/dev/null".into();
+                ("new file mode 100644\n".to_string(), "", content.as_str())
+            }
+            Change::Remove { orig, executable } => {
+                to = "/dev/null".into();
+                let mode = if *executable { "100755" } else { "100644" };
+                (format!("deleted file mode {mode}\n"), orig.as_str(), "")
+            }
+            Change::Modify { orig, new, rename } => {
+                let mut header = String::new();
+                if let Some(renamed) = rename {
+                    target = renamed;
+                    to = format!("b/{renamed}");
+                    header = format!("rename from {path}\nrename to {renamed}\n");
+                }
+                (header, orig.as_str(), new.as_str())
+            }
         };
+        out.push_str(&format!("diff --git a/{path} b/{target}\n{header}"));
+        // A rename alone has no diff.
+        if target != path && orig == new {
+            continue;
+        }
         let mut options = DiffOptions::new();
         options
             .set_original_filename(from)
-            .set_modified_filename(format!("b/{path}"));
-        let patch = options.create_patch(orig.as_deref().unwrap_or(""), new);
-        out.push_str(&format!(
-            "diff --git a/{path} b/{path}\n{mode}{}",
-            formatter.fmt_patch(&patch)
-        ));
+            .set_modified_filename(to);
+        let patch = options.create_patch(orig, new);
+        out.push_str(&formatter.fmt_patch(&patch).to_string());
     }
     out
 }
 
-fn apply(root: &Path, files: &Files) -> Result<()> {
+fn create_parent(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), fs::create_dir_all)
+}
+
+fn apply(root: &Path, changes: &Changes) -> Result<()> {
+    // A symlink may have appeared, which would redirect a write.
+    let same_place = |path: &str| -> Result<()> {
+        ensure!(patch_key(root, path)? == path, "{path}: now points elsewhere");
+        Ok(())
+    };
+    let vacant = |path: &str| -> Result<()> {
+        same_place(path)?;
+        ensure!(
+            !root.join(path).exists(),
+            "{path}: now exists; call save again"
+        );
+        Ok(())
+    };
     // The user may have taken a while, so check every file before writing any.
-    for (path, (orig, _)) in files {
-        // A symlink may have appeared, which would redirect the write.
-        ensure!(patch_key(root, path)? == *path, "{path}: now points elsewhere");
-        let full = root.join(path);
-        let unchanged = match orig {
-            Some(orig) => fs::read_to_string(full).is_ok_and(|now| now == *orig),
-            None => !full.exists(),
-        };
-        ensure!(unchanged, "{path}: changed since the patch was made; call save again");
-    }
-    for (path, (orig, new)) in files {
-        let full = root.join(path);
-        if orig.is_some() {
-            // Writing in place keeps the file's permissions.
-            fs::write(full, new)?;
-        } else {
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
+    for (path, change) in changes {
+        let orig = match change {
+            Change::Create(_) => {
+                vacant(path)?;
+                continue;
             }
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(full)?
-                .write_all(new.as_bytes())?;
+            Change::Remove { orig, .. } => orig,
+            Change::Modify { orig, rename, .. } => {
+                if let Some(to) = rename {
+                    vacant(to)?;
+                }
+                orig
+            }
+        };
+        same_place(path)?;
+        ensure!(
+            fs::read_to_string(root.join(path)).is_ok_and(|now| now == *orig),
+            "{path}: changed since the patch was made; call save again"
+        );
+    }
+    for (path, change) in changes {
+        let full = root.join(path);
+        match change {
+            Change::Create(content) => {
+                create_parent(&full)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(full)?
+                    .write_all(content.as_bytes())?;
+            }
+            Change::Remove { .. } => fs::remove_file(full)?,
+            Change::Modify { orig, new, rename } => {
+                let target = match rename {
+                    Some(to) => {
+                        let target = root.join(to);
+                        create_parent(&target)?;
+                        fs::rename(full, &target)?;
+                        target
+                    }
+                    None => full,
+                };
+                // Writing in place keeps the file's permissions.
+                if orig != new {
+                    fs::write(target, new)?;
+                }
+            }
         }
     }
     Ok(())
@@ -531,46 +702,104 @@ mod tests {
     use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
     use std::os::unix::fs::PermissionsExt;
 
+    fn modify(orig: &str, new: &str, rename: Option<&str>) -> Change {
+        Change::Modify {
+            orig: orig.into(),
+            new: new.into(),
+            rename: rename.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn conflicting_changes_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("f"), "a\n").unwrap();
+        fs::write(root.join("g"), "a\n").unwrap();
+        for changes in [
+            json!([]),
+            json!([{"type": "create", "path": "f", "content": ""}]),
+            json!([{"type": "remove", "path": "missing"}]),
+            json!([{"type": "modify", "path": "f"}]),
+            json!([{"type": "modify", "path": "f", "rename": "g"}]),
+            json!([{"type": "remove", "path": "f", "content": ""}]),
+            json!([{"type": "remove", "path": "f"}, {"type": "remove", "path": "f"}]),
+            json!([{"type": "modify", "path": "f", "rename": "h"},
+                {"type": "create", "path": "h", "content": ""}]),
+        ] {
+            assert!(plan(&root, &json!({"changes": changes})).is_err(), "{changes}");
+        }
+    }
+
     #[test]
     fn only_unchanged_files_are_written() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         fs::write(root.join("f"), "a\n").unwrap();
         fs::write(root.join("g"), "edited\n").unwrap();
-        let change = |old: &str| (Some(old.to_string()), "b\n".to_string());
-        let stale = Files::from([("f".into(), change("a\n")), ("g".into(), change("a\n"))]);
+        let change = || modify("a\n", "b\n", None);
+        let stale = Changes::from([("f".into(), change()), ("g".into(), change())]);
         assert!(apply(&root, &stale).is_err());
         assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "a\n");
-        let existing = Files::from([("f".into(), (None, "b\n".into()))]);
+        let existing = Changes::from([("f".into(), Change::Create("b\n".into()))]);
         assert!(apply(&root, &existing).is_err());
-        let outside = Files::from([("../x".into(), (None, "x\n".into()))]);
+        let occupied = Changes::from([("f".into(), modify("a\n", "a\n", Some("g")))]);
+        assert!(apply(&root, &occupied).is_err());
+        let outside = Changes::from([("../x".into(), Change::Create("x\n".into()))]);
         assert!(apply(&root, &outside).is_err());
         assert!(patch_key(&root, ".git/hooks/pre-commit").is_err());
     }
 
     #[test]
     fn rendered_patches_can_be_read_back() {
-        let files = Files::from([
-            ("a b.sh".into(), (Some("one\n\ntwo".into()), "one\n\nthree".into())),
-            ("sub/new.txt".into(), (None, "hi\n".into())),
-            ("empty".into(), (None, String::new())),
+        let removed = Change::Remove {
+            orig: "bye\n".into(),
+            executable: true,
+        };
+        let changes = Changes::from([
+            ("a b.sh".into(), modify("one\n\ntwo", "one\n\nthree", None)),
+            ("sub/new.txt".into(), Change::Create("hi\n".into())),
+            ("empty".into(), Change::Create(String::new())),
+            ("gone".into(), removed),
+            ("moved".into(), modify("x\n", "x\n", Some("sub/moved"))),
+            ("old".into(), modify("x\n", "y\n", Some("new"))),
         ]);
-        let patch = render(&files);
-        let mut read = Files::new();
+        let patch = render(&changes);
+        let mut read = 0;
         for file in PatchSet::parse(&patch, ParseOptions::gitdiff()) {
             let file = file.unwrap();
-            let name = match file.operation() {
-                FileOperation::Create(name) => name,
-                FileOperation::Modify { modified, .. } => modified,
+            let (path, target) = match file.operation() {
+                FileOperation::Create(name) => {
+                    let path = name.strip_prefix("b/").unwrap();
+                    (path, path)
+                }
+                FileOperation::Delete(name) => {
+                    let path = name.strip_prefix("a/").unwrap();
+                    (path, path)
+                }
+                FileOperation::Modify { original, modified } => (
+                    original.strip_prefix("a/").unwrap(),
+                    modified.strip_prefix("b/").unwrap(),
+                ),
+                FileOperation::Rename { from, to } => (from.as_ref(), to.as_ref()),
                 _ => panic!("unexpected operation"),
             };
-            let path = name.strip_prefix("b/").unwrap();
-            let orig = files[path].0.clone();
-            let hunks = file.patch().as_text().unwrap();
-            let new = diffy::apply(orig.as_deref().unwrap_or(""), hunks).unwrap();
-            read.insert(path.to_string(), (orig, new));
+            let (orig, new) = match &changes[path] {
+                Change::Create(content) => ("", content.as_str()),
+                Change::Remove { orig, .. } => (orig.as_str(), ""),
+                Change::Modify { orig, new, rename } => {
+                    assert_eq!(rename.as_deref().unwrap_or(path), target);
+                    (orig.as_str(), new.as_str())
+                }
+            };
+            let applied = file
+                .patch()
+                .as_text()
+                .map_or(orig.to_string(), |hunks| diffy::apply(orig, hunks).unwrap());
+            assert_eq!(applied, new, "{path}");
+            read += 1;
         }
-        assert_eq!(read, files);
+        assert_eq!(read, changes.len());
     }
 
     #[test]
@@ -603,10 +832,15 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         fs::write(root.join("a b.sh"), "one\ntwo").unwrap();
         fs::set_permissions(root.join("a b.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        let args = json!({"subject": "Update", "edits": [
-            {"path": "a b.sh", "old": "two", "new": "three"},
-            {"path": "sub/new.txt", "old": "", "new": "hi\n"},
-            {"path": "empty", "old": "", "new": ""},
+        fs::write(root.join("gone"), "bye\n").unwrap();
+        fs::write(root.join("tool"), "run\n").unwrap();
+        fs::set_permissions(root.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        let args = json!({"subject": "Update", "changes": [
+            {"type": "modify", "path": "a b.sh", "edits": [{"old": "two", "new": "three"}]},
+            {"type": "create", "path": "sub/new.txt", "content": "hi\n"},
+            {"type": "create", "path": "empty", "content": ""},
+            {"type": "remove", "path": "gone"},
+            {"type": "modify", "path": "tool", "rename": "bin/tool"},
         ]});
         let mut shown = String::new();
         let rejected = save(&root, "m", &args, |_| Choice::Reject("no".into())).unwrap();
@@ -636,6 +870,10 @@ mod tests {
             "hi\n"
         );
         assert!(root.join("empty").exists());
+        assert!(!root.join("gone").exists());
+        assert!(!root.join("tool").exists());
+        assert_eq!(fs::read_to_string(root.join("bin/tool")).unwrap(), "run\n");
+        assert!(executable(&root.join("bin/tool")));
         assert_ne!(
             fs::metadata(root.join("a b.sh"))
                 .unwrap()

@@ -104,11 +104,11 @@ Empty strings count as unset. Here is every option with its default:
 ```toml
 system_prompt = """\
 You are a coding assistant. Paths are relative to the project root. \
-To change files, call save with a subject and the edits. If the user accepts and applies it, \
+To change files, call save with a subject and the changes. If the user accepts and applies it, \
 the program exits. \
 Each round of tool calls costs the user a review, so request every call you can \
 in a single response: for example, read all relevant files at once and put all \
-edits in one save. Only wait when a call needs an earlier result. \
+changes in one save. Only wait when a call needs an earlier result. \
 When requirements are unclear, put all your questions in one ask call."""
 
 [gateway]
@@ -142,7 +142,7 @@ Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 | --- | --- | --- |
 | `search` | Regex search, with optional context lines | once per pattern and path |
 | `read` | Read a file or a range of lines | once per file |
-| `save` | Propose edits as a patch to apply and/or save | you choose for each patch |
+| `save` | Propose changes as a patch to apply and/or save | you choose for each patch |
 | `list_tree` | List files | once per path |
 | `get_url` | Fetch an `http(s)` URL | every call |
 | `ask` | Ask you a list of questions | none needed |
@@ -166,8 +166,11 @@ Approvals are held in memory and are never written to disk.
 
 ## How edits work
 
-1. The model calls `save` with a subject and text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
-2. rig checks the edits, then shows you the model's chat text and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
+1. The model calls `save` with a subject and a list of changes, at most one per file. Each has a `type`:
+   - `create`: a new file at `path` with `content`.
+   - `remove`: deletes the file at `path`.
+   - `modify`: changes the file at `path` with `edits` (text replacements, where each `old` string must match exactly once), moves it to `rename`, or both.
+2. rig checks the changes, then shows you the model's chat text and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
 3. You choose what to do:
    - `y` applies it, and rig exits.
    - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching your files.
@@ -175,7 +178,7 @@ Approvals are held in memory and are never written to disk.
 
    Without a terminal, nothing is written. If anything fails, the model is told and the conversation continues.
 
-Edits are made in memory, and patches are formatted with [`diffy`](https://crates.io/crates/diffy). Before writing anything, rig checks every file in the patch: if any has changed in any way since the patch was made, or a new file now exists, nothing is written. Existing files keep their permissions. Deleting and renaming files are not supported.
+Changes are prepared in memory, and patches are formatted with [`diffy`](https://crates.io/crates/diffy). Before writing anything, rig checks every file in the patch: if any has changed in any way since the patch was made, or a file now exists where one would be created or moved to, nothing is written. Modified and renamed files keep their permissions. Symlinks can't be removed or renamed.
 
 Add `.patches/` to your project's `.gitignore`.
 

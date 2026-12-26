@@ -13,11 +13,11 @@ pub const FILE: &str = ".rig.toml";
 
 /// The system prompt, unless the config file sets another.
 const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
-    To change files, call save with a subject and the edits. If the user accepts and applies it, \
+    To change files, call save with a subject and the changes. If the user accepts and applies it, \
     the program exits. \
     Each round of tool calls costs the user a review, so request every call you can \
     in a single response: for example, read all relevant files at once and put all \
-    edits in one save. Only wait when a call needs an earlier result. \
+    changes in one save. Only wait when a call needs an earlier result. \
     When requirements are unclear, put all your questions in one ask call.";
 
 /// The resolved configuration.
