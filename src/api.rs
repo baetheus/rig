@@ -133,7 +133,7 @@ impl Api {
         if !self.key.is_empty() {
             request = request.header("authorization", format!("Bearer {}", self.key));
         }
-        let mut response = request.send_json(body).map_err(&failed)?;
+        let mut response = request.send_json(body).map_err(failed)?;
         let code = response.status().as_u16();
         // Read first, so a timeout isn't reported as invalid JSON.
         let mut bytes = Vec::new();
