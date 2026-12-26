@@ -14,14 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const NAMES: [&str; 6] = [
-    "search",
-    "list_tree",
-    "read",
-    "get_url",
-    "check_patch",
-    "offer_patch",
-];
+pub const NAMES: [&str; 5] = ["search", "list_tree", "read", "get_url", "save"];
 const MAX_LINES: usize = 400;
 const MAX_BYTES: usize = 40_000;
 
@@ -54,17 +47,15 @@ pub fn schema() -> Value {
         ),
         f("get_url", "HTTP GET a URL", json!({"url": s}), &["url"]),
         f(
-            "check_patch",
-            "Build a patchfile. Each old must match exactly once; empty old creates a new file",
-            json!({"edits": {"type": "array", "items": {"type": "object",
+            "save",
+            "Save changes as a patchfile in .patches/ and ask the user to apply it. \
+             If the user says yes, the patch is applied and the program exits, so include \
+             every change in one call and say anything the user needs to know before it. \
+             Each old must match exactly once; empty old creates a new file",
+            json!({"subject": {"type": "string", "description": "Describes the changes being made"},
+            "edits": {"type": "array", "items": {"type": "object",
             "properties": {"path": s, "old": s, "new": s}, "required": ["path", "old", "new"]}}}),
-            &["edits"]
-        ),
-        f(
-            "offer_patch",
-            "Check a patchfile and offer to apply it",
-            json!({"patchfile": s}),
-            &["patchfile"]
+            &["subject", "edits"]
         ),
     ])
 }
@@ -166,7 +157,7 @@ impl Sink for Hits<'_> {
     }
 }
 
-pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
+pub fn run(root: &Path, model: &str, name: &str, a: &Value) -> Result<String> {
     let dir = || resolve(root, a["path"].as_str().unwrap_or("."));
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
     match name {
@@ -270,15 +261,26 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
                 .read_to_end(&mut buf)?;
             Ok(cap(String::from_utf8_lossy(&buf).into_owned()))
         }
-        "check_patch" => check_patch(root, a),
-        "offer_patch" => offer_patch(root, str_arg(a, "patchfile")?),
+        "save" => {
+            let confirm = |patch: &str| {
+                eprintln!("\n{}", clean(patch));
+                ask("Apply this patch? [y/N]: ") == "y"
+            };
+            if !save(root, model, a, confirm)? {
+                return Ok("User declined the patch.".into());
+            }
+            eprintln!("Patch applied.");
+            io::stdout().flush().ok();
+            std::process::exit(0)
+        }
         _ => bail!("unknown tool"),
     }
 }
 
 type Files = BTreeMap<String, (Option<String>, String)>;
 
-fn check_patch(root: &Path, a: &Value) -> Result<String> {
+/// Turn the edits into a git-style diff, without writing anything.
+fn diff_edits(root: &Path, a: &Value) -> Result<String> {
     // path -> (original, or None for a new file; edited)
     let mut files = Files::new();
     for e in a["edits"].as_array().context("missing 'edits'")? {
@@ -320,18 +322,92 @@ fn check_patch(root: &Path, a: &Value) -> Result<String> {
         let binary = new.contains('\0') || orig.as_ref().is_some_and(|o| o.contains('\0'));
         ensure!(!binary, "{path}: binary content");
     }
-    let patch = render(&files);
-    apply(root, &patch, true)?;
-    let dir = resolve(root, ".harness")?;
-    fs::create_dir_all(&dir)?;
-    let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let name = format!(".harness/{id}.patch");
-    fs::OpenOptions::new()
+    Ok(render(&files))
+}
+
+/// Make the subject a single line that contains no diff syntax markers.
+fn clean_subject(subject: &str) -> String {
+    let spaced = subject.replace(char::is_control, " ");
+    let words: Vec<_> = spaced.split_whitespace().collect();
+    let mut out = String::new();
+    for c in words.join(" ").chars() {
+        // A backslash goes before the character that would complete a marker.
+        let completes = match c {
+            '-' => out.ends_with("--"),
+            '+' => out.ends_with("++"),
+            '@' => out.ends_with('@'),
+            'f' => out.ends_with("dif"),
+            _ => false,
+        };
+        if completes {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The UTC calendar date, given the number of days since 1970-01-01.
+fn date(days: u64) -> String {
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// 64-bit FNV-1a. It names files and is not a security measure.
+fn content_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Write a patchfile to .patches/<date>-<hash>.patchfile and return its name.
+fn store(root: &Path, patch: &str) -> Result<String> {
+    fs::create_dir_all(resolve(root, ".patches")?)?;
+    let days = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400;
+    let name = format!(
+        ".patches/{}-{:016x}.patchfile",
+        date(days),
+        content_hash(patch)
+    );
+    let full = resolve(root, &name)?;
+    match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(root.join(&name))?
-        .write_all(patch.as_bytes())?;
-    Ok(format!("patchfile: {name}\n{}", cap(patch)))
+        .open(&full)
+    {
+        Ok(mut file) => file.write_all(patch.as_bytes())?,
+        // The same patch can be offered again, for example after being declined.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ensure!(
+            fs::read_to_string(&full)? == patch,
+            "{name} already exists with different content"
+        ),
+        Err(e) => return Err(e).with_context(|| format!("cannot create {name}")),
+    }
+    Ok(name)
+}
+
+/// Build, check, store and offer a patch. Returns whether it was applied.
+fn save(root: &Path, model: &str, a: &Value, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+    let subject = clean_subject(str_arg(a, "subject")?);
+    ensure!(!subject.is_empty(), "'subject' is empty");
+    let diff = diff_edits(root, a)?;
+    apply(root, &diff, true)?;
+    let model = model.replace(char::is_control, "");
+    let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{diff}");
+    let name = store(root, &patch)?;
+    if !confirm(&patch) {
+        return Ok(false);
+    }
+    // This checks again, in case files changed while the user was deciding.
+    apply(root, &diff, false).with_context(|| format!("could not apply {name}"))?;
+    Ok(true)
 }
 
 /// Format changes as a git-style patch.
@@ -385,7 +461,7 @@ fn plan(root: &Path, patch: &str) -> Result<Files> {
     // again ensures that what the user is shown is exactly what would change.
     ensure!(
         render(&files) == patch,
-        "patch is stale or malformed; run check_patch again"
+        "patch is stale or malformed; call save again"
     );
     Ok(files)
 }
@@ -415,18 +491,6 @@ fn apply(root: &Path, patch: &str, check: bool) -> Result<()> {
     Ok(())
 }
 
-fn offer_patch(root: &Path, file: &str) -> Result<String> {
-    // Read once, so what is shown is exactly what gets applied.
-    let patch = fs::read_to_string(resolve(root, file)?)?;
-    apply(root, &patch, true)?;
-    eprintln!("\n{}", clean(&patch));
-    if ask("Apply this patch? [y/N]: ") != "y" {
-        return Ok("User declined the patch.".into());
-    }
-    apply(root, &patch, false)?;
-    Ok("Patch applied.".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,29 +511,45 @@ mod tests {
     }
 
     #[test]
+    fn header_helpers() {
+        let subject = clean_subject("a\n----- +++ @@@ diff --git");
+        for marker in ["---", "+++", "@@", "diff", "\n"] {
+            assert!(!subject.contains(marker), "{subject}");
+        }
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(19_782), "2024-02-29");
+    }
+
+    #[test]
     fn round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         fs::write(root.join("a b.sh"), "one\ntwo").unwrap();
         fs::set_permissions(root.join("a b.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        let out = check_patch(
-            &root,
-            &json!({"edits": [
-                {"path": "a b.sh", "old": "two", "new": "three"},
-                {"path": "sub/new.txt", "old": "", "new": "hi\n"},
-                {"path": "empty", "old": "", "new": ""},
-            ]}),
-        )
-        .unwrap();
+        let args = json!({"subject": "Update", "edits": [
+            {"path": "a b.sh", "old": "two", "new": "three"},
+            {"path": "sub/new.txt", "old": "", "new": "hi\n"},
+            {"path": "empty", "old": "", "new": ""},
+        ]});
+        let mut shown = String::new();
+        let declined = save(&root, "m", &args, |p| {
+            shown = p.into();
+            false
+        });
+        assert!(!declined.unwrap());
         assert_eq!(fs::read_to_string(root.join("a b.sh")).unwrap(), "one\ntwo");
-        let file = out
-            .lines()
+        let stored = fs::read_dir(root.join(".patches"))
+            .unwrap()
             .next()
             .unwrap()
-            .strip_prefix("patchfile: ")
-            .unwrap();
-        let patch = fs::read_to_string(root.join(file)).unwrap();
-        apply(&root, &patch, false).unwrap();
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(stored).unwrap(), shown);
+        let patch = shown
+            .strip_prefix("Subject: Update\nOrigin: rig:m\n\n")
+            .unwrap()
+            .to_string();
+        assert!(save(&root, "m", &args, |_| true).unwrap());
         assert_eq!(
             fs::read_to_string(root.join("a b.sh")).unwrap(),
             "one\nthree"

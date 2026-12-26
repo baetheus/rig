@@ -7,12 +7,12 @@ use std::{collections::BTreeSet, env, fs, path::{Path, PathBuf}};
 pub struct Perms { file: PathBuf, key: String, all: Value }
 
 fn savable(tool: &str) -> bool {
-    matches!(tool, "read" | "search" | "check_patch")
+    matches!(tool, "read" | "search" | "save")
 }
 
 impl Perms {
     pub fn load(root: &Path) -> Result<Self> {
-        let file = PathBuf::from(env::var("HOME")?).join(".config/harness/perms.json");
+        let file = PathBuf::from(env::var("HOME")?).join(".config/rig/perms.json");
         let all = fs::read_to_string(&file).ok()
             .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
         Ok(Self { file, key: root.display().to_string(), all })

@@ -27,12 +27,12 @@ pub fn ask(prompt: &str) -> String {
 }
 
 const HELP: &str = "\
-harness - a minimal AI coding harness for Chat Completions APIs
+rig - a minimal AI coding harness for Chat Completions APIs
 
 USAGE:
-    harness [OPTIONS]                   Start an interactive session
-    harness chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
-    harness help                        Show this help
+    rig [OPTIONS]                   Start an interactive session
+    rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
+    rig help                        Show this help
 
 COMMANDS:
     chat                   Send the prompt from arguments, stdin or both.
@@ -63,25 +63,24 @@ SESSION COMMANDS:
 TOOLS (all file access is confined to the current directory):
     search                 Regex search with optional context lines    [savable]
     read                   Read a file or a range of lines             [savable]
-    check_patch            Build a patchfile in .harness/              [savable]
+    save                   Save a patchfile, then offer to apply it    [savable]
     list_tree              List files                                  [asks every time]
     get_url                Fetch an http(s) URL                        [asks every time]
-    offer_patch            Check a patchfile, then offer to apply it   [asks every time]
 
     Every tool asks first. Answer y (once), N (deny) or, for savable
     tools, a (always, for this directory). Saved grants are stored in
-    ~/.config/harness/perms.json.
+    ~/.config/rig/perms.json.
 
     When several calls need permission, answer y to allow all of them,
     p to pick one by one, or N to deny all. Applying a patch is always
-    confirmed separately.
+    confirmed separately. After a patch is applied, the program exits.
 
 EXAMPLES:
-    harness chat \"What is the temperature in Spain?\"
-    echo \"What is the temperature in Spain?\" | harness chat
-    cat src/main.rs | harness chat explain this file
-    LLM_BASE_URL=<url> LLM_API_KEY=<key> LLM_MODEL=<name> harness
-    harness -u http://localhost:11434/v1 -m <name>
+    rig chat \"What is the temperature in Spain?\"
+    echo \"What is the temperature in Spain?\" | rig chat
+    cat src/main.rs | rig chat explain this file
+    LLM_BASE_URL=<url> LLM_API_KEY=<key> LLM_MODEL=<name> rig
+    rig -u http://localhost:11434/v1 -m <name>
 ";
 
 struct Config { base: String, key: String, model: String, chat: bool, prompt: String }
@@ -129,7 +128,7 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
         };
         let slot = match flag {
             "help" | "-h" | "--help" => { print!("{HELP}"); return Ok(None); }
-            "-V" | "--version" => { println!("harness {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
+            "-V" | "--version" => { println!("rig {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
             "-m" | "--model" => &mut model,
             "-u" | "--base-url" => &mut base,
             _ => return Err(anyhow!("unknown argument '{arg}'")),
@@ -180,11 +179,11 @@ fn main() -> Result<()> {
     let mut perms = Perms::load(&root)?;
     let mut history = vec![json!({"role": "system", "content":
         "You are a coding assistant. Paths are relative to the project root. \
-         To change files, call check_patch, then offer_patch with the returned patchfile. \
+         To change files, call save with a subject and the edits. If the user accepts, \
+         the patch is applied and the program exits. \
          Each round of tool calls costs the user a review, so request every call you can \
          in a single response: for example, read all relevant files at once and put all \
-         edits in one check_patch. Only wait when a call needs an earlier result, as \
-         offer_patch needs check_patch."})];
+         edits in one save. Only wait when a call needs an earlier result."})];
 
     let piped = !io::stdin().is_terminal();
     if chat {
@@ -208,7 +207,7 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("harness: {} via {} in {}\nType /help for help, /exit to quit.",
+    println!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
         clean(&model), clean(&base), root.display());
 
     loop {
@@ -269,7 +268,7 @@ fn turn(base: &str, key: &str, model: &str, root: &Path, perms: &mut Perms, hist
         for (call, parsed) in calls.iter().zip(parsed) {
             let out = parsed.and_then(|(name, args)| {
                 if !decisions.next().unwrap_or(false) { return Ok("Permission denied by user.".into()); }
-                tools::run(root, name, &args)
+                tools::run(root, model, name, &args)
             }).unwrap_or_else(|e| {
                 ui::error(&format!("tool failed: {e:#}"));
                 format!("error: {e:#}")

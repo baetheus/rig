@@ -1,4 +1,4 @@
-# harness
+# rig
 
 A minimal AI coding harness for Chat Completions APIs. Run it in a project directory, ask questions about the code, and review each change before it is applied.
 
@@ -16,7 +16,7 @@ cd your/project
 export LLM_BASE_URL=...
 export LLM_API_KEY=...   # if your provider needs one
 export LLM_MODEL=...
-harness
+rig
 ```
 
 ### Requirements
@@ -30,9 +30,9 @@ You don't need the `git` command, and your project doesn't need to be a Git repo
 ## Usage
 
 ```text
-harness [OPTIONS]                   Start an interactive session
-harness chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
-harness help                        Show help
+rig [OPTIONS]                   Start an interactive session
+rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
+rig help                        Show help
 ```
 
 | Option | Description |
@@ -44,7 +44,7 @@ harness help                        Show help
 
 ### Interactive sessions
 
-Enter one prompt per line. The conversation is kept until you exit and is not saved. If a request fails, that turn is dropped from the history and you can try again. Files changed during the turn stay changed.
+Enter one prompt per line. The conversation is kept until you exit and is not saved. Applying a patch exits the program. If a request fails, that turn is dropped from the history and you can try again.
 
 | Command | Description |
 | --- | --- |
@@ -54,9 +54,9 @@ Enter one prompt per line. The conversation is kept until you exit and is not sa
 ### One-shot prompts
 
 ```sh
-harness chat "Where is the config parsed?"
-cat build.log | harness chat "why did this fail?"
-harness chat "Summarize this project" > summary.md
+rig chat "Where is the config parsed?"
+cat build.log | rig chat "why did this fail?"
+rig chat "Summarize this project" > summary.md
 ```
 
 With both arguments and piped input, the input is appended to the prompt. With neither, `chat` starts an interactive session.
@@ -68,7 +68,7 @@ Permission prompts go to stderr, so redirected stdout stays free of them. When s
 The API key is optional. For example, with a local Ollama server:
 
 ```sh
-harness -u http://localhost:11434/v1 -m <model>
+rig -u http://localhost:11434/v1 -m <model>
 ```
 
 ## Configuration
@@ -98,10 +98,9 @@ export LLM_MODEL=...   # `export` and comments are allowed
 | --- | --- | :---: |
 | `search` | Regex search, with optional context lines | yes |
 | `read` | Read a file or a range of lines | yes |
-| `check_patch` | Validate edits and save them as a patchfile | yes |
+| `save` | Save edits as a patchfile, then offer to apply it | yes |
 | `list_tree` | List files | no |
 | `get_url` | Fetch an `http(s)` URL | no |
-| `offer_patch` | Show a patch, then offer to apply it | no |
 
 `search` and `list_tree` respect `.gitignore` and skip hidden files.
 
@@ -115,17 +114,17 @@ When a tool asks, answer:
 
 When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. Applying a patch is **always** confirmed separately.
 
-"Always" grants are stored in `~/.config/harness/perms.json`, outside the project, so a repository can't pre-approve itself. To revoke a grant, edit or delete that file.
+"Always" grants are stored in `~/.config/rig/perms.json`, outside the project, so a repository can't pre-approve itself. To revoke a grant, edit or delete that file.
 
 ## How edits work
 
-1. The model calls `check_patch` with text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
-2. The harness checks that the patch applies and saves it to `.harness/<id>.patch`. Your source files are not yet touched.
-3. The model calls `offer_patch`. You see the diff and answer `y` or `N`.
+1. The model calls `save` with a subject and text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
+2. rig checks that the patch applies and saves it to `.patches/<date>-<hash>.patchfile` (UTC date). Your source files are not yet touched. The patchfile starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
+3. You see the patchfile and answer `y` or `N`. On `y` the patch is applied and rig exits. On `N`, or if anything fails, the model is told and the session continues.
 
-Patches are built with [`diffy`](https://crates.io/crates/diffy) and applied in memory. Files are written only after every change in the patch has applied, and existing files keep their permissions. A patch is rejected if it no longer matches the files exactly, including line numbers, or isn't in the format `check_patch` writes. Deleting and renaming files are not supported.
+Patches are built with [`diffy`](https://crates.io/crates/diffy) and applied in memory. Files are written only after every change in the patch has applied, and existing files keep their permissions. A patch is rejected if it no longer matches the files exactly, including line numbers, or isn't in the format `save` writes. Deleting and renaming files are not supported.
 
-Add `.harness/` to your project's `.gitignore`.
+Add `.patches/` to your project's `.gitignore`.
 
 ## Security notes
 

@@ -66,13 +66,12 @@ pub fn summary(tool: &str, args: &Value) -> String {
         }
         "list_tree" => format!("{:?}", get("path")),
         "get_url" => format!("{:?}", get("url")),
-        "offer_patch" => format!("{:?}", get("patchfile")),
-        "check_patch" => {
+        "save" => {
             let edits = args["edits"].as_array().map(Vec::as_slice).unwrap_or_default();
             let mut paths: Vec<_> = edits.iter().filter_map(|e| e["path"].as_str()).collect();
             paths.sort();
             paths.dedup();
-            format!("{} edit(s) to {paths:?}", edits.len())
+            format!("{:?}: {} edit(s) to {paths:?}", get("subject"), edits.len())
         }
         _ => String::new(),
     };
