@@ -13,14 +13,11 @@ const HELP: &str = "\
 rig - a minimal AI coding harness for Chat Completions APIs
 
 USAGE:
-    rig [OPTIONS]                   Start an interactive prompt
-    rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
-    rig help                        Show this help
+    rig [OPTIONS] [PROMPT]...
 
-COMMANDS:
-    chat                   Send the prompt from arguments, stdin or both.
-                           With neither, start an interactive prompt.
-    help                   Show this help
+    Answers the prompt from arguments, stdin or both, then exits. With neither,
+    starts an interactive prompt. Options go before the prompt; use -- if the
+    prompt starts with a dash.
 
 OPTIONS:
     -m, --model <NAME>     Model to use
@@ -66,14 +63,14 @@ TOOLS (all file access is confined to the current directory):
     If a request to the model times out, rig offers to retry it.
 
 EXAMPLES:
-    rig chat \"What is the temperature in Spain?\"
-    echo \"What is the temperature in Spain?\" | rig chat
-    cat src/main.rs | rig chat explain this file
+    rig \"What is the temperature in Spain?\"
+    echo \"What is the temperature in Spain?\" | rig
+    cat src/main.rs | rig explain this file
     rig -u <url> -k <key> -m <name>
     rig -u http://localhost:11434/v1 -m <name>
 ";
 
-struct Config { base: String, key: String, model: String, chat: bool, prompt: String }
+struct Config { base: String, key: String, model: String, prompt: String }
 
 /// Options from either the flags or the config file.
 #[derive(Default)]
@@ -121,16 +118,15 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
 /// Returns None when the arguments only asked for information.
 fn configure(args: &[String]) -> Result<Option<Config>> {
     let mut flags = Settings::default();
-    let (mut chat, mut words) = (false, Vec::new());
+    let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        // After `chat`, the first non-flag (or `--`) starts the prompt.
-        if chat && (arg == "--" || !arg.starts_with('-')) {
+        // The first non-flag (or `--`) starts the prompt.
+        if arg == "--" || !arg.starts_with('-') {
             if arg != "--" { words.push(arg.clone()); }
             words.extend(it.by_ref().cloned());
             break;
         }
-        if arg == "chat" && !chat { chat = true; continue; }
         if arg == "--no-color" {
             flags.no_color = true;
             ui::disable_color();
@@ -141,7 +137,7 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
             _ => (arg.as_str(), None),
         };
         let slot = match flag {
-            "help" | "-h" | "--help" => { print!("{HELP}"); return Ok(None); }
+            "-h" | "--help" => { print!("{HELP}"); return Ok(None); }
             "-V" | "--version" => { println!("rig {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
             "-m" | "--model" => &mut flags.model,
             "-u" | "--base-url" => &mut flags.base,
@@ -172,7 +168,6 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
         base: base.unwrap_or_default(),
         key: key.unwrap_or_default(),
         model: model.unwrap_or_default(),
-        chat,
         prompt: words.join(" "),
     }))
 }
@@ -185,7 +180,7 @@ fn report(result: Result<()>) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let Config { base, key, model, chat, mut prompt } = match configure(&args) {
+    let Config { base, key, model, mut prompt } = match configure(&args) {
         Ok(Some(config)) => config,
         Ok(None) => return Ok(()),
         Err(e) => {
@@ -200,24 +195,22 @@ fn main() -> Result<()> {
     let mut session = Session::new(base, key, model, root);
 
     let piped = !io::stdin().is_terminal();
-    if chat {
-        if piped {
-            let mut input = String::new();
-            io::stdin().read_to_string(&mut input)?;
-            prompt = format!("{prompt}\n\n{input}");
+    if piped {
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input)?;
+        prompt = format!("{prompt}\n\n{input}");
+    }
+    let prompt = prompt.trim();
+    if !prompt.is_empty() {
+        if let Err(e) = session.send(prompt) {
+            ui::error(&format!("{e:#}"));
+            std::process::exit(1);
         }
-        let prompt = prompt.trim();
-        if !prompt.is_empty() {
-            if let Err(e) = session.send(prompt) {
-                ui::error(&format!("{e:#}"));
-                std::process::exit(1);
-            }
-            return Ok(());
-        }
-        if piped {
-            ui::error("empty prompt");
-            std::process::exit(2);
-        }
+        return Ok(());
+    }
+    if piped {
+        ui::error("empty prompt");
+        std::process::exit(2);
     }
 
     println!("{banner}");

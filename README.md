@@ -33,10 +33,10 @@ You don't need the `git` command, and your project doesn't need to be a Git repo
 ## Usage
 
 ```text
-rig [OPTIONS]                   Start an interactive prompt
-rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
-rig help                        Show help
+rig [OPTIONS] [PROMPT]...
 ```
+
+rig answers the prompt from arguments, stdin or both, then exits. With neither, it starts an interactive prompt. Options go before the prompt; use `--` if the prompt starts with a dash.
 
 | Option | Description |
 | --- | --- |
@@ -61,12 +61,12 @@ If the connection to the model times out, rig offers to retry the last request. 
 ### One-shot prompts
 
 ```sh
-rig chat "Where is the config parsed?"
-cat build.log | rig chat "why did this fail?"
-rig chat "Summarize this project" > summary.md
+rig "Where is the config parsed?"
+cat build.log | rig "why did this fail?"
+rig "Summarize this project" > summary.md
 ```
 
-With both arguments and piped input, the input is appended to the prompt. With neither, `chat` starts an interactive prompt.
+With both arguments and piped input, the input is appended to the prompt.
 
 Permission prompts go to stderr, so redirected stdout stays free of them. When stdin is a pipe, your answers are read from the terminal, never from the piped text. Without a terminal, anything not already allowed is denied.
 
@@ -165,6 +165,8 @@ Most providers cache a repeated prompt prefix automatically. rig appends to the 
 
 ## Development
 
+With Nix flakes, `nix develop` provides the toolchain plus `build` and `run` shortcuts (x86_64 Linux, aarch64 Linux and Apple Silicon macOS).
+
 ```sh
 cargo build
 cargo test
@@ -172,12 +174,4 @@ cargo clippy
 cargo fmt
 ```
 
-With Nix flakes, `nix develop` provides the toolchain plus `build` and `run` shortcuts (x86_64 Linux, aarch64 Linux and Apple Silicon macOS).
 
-| File | Contents |
-| --- | --- |
-| `src/main.rs` | Arguments, configuration and the input loop |
-| `src/session.rs` | API requests and tool calls |
-| `src/tools.rs` | Tool definitions, path confinement and patching |
-| `src/perms.rs` | Permission prompts |
-| `src/ui.rs` | Terminal input and output |

@@ -23,7 +23,7 @@
       ];
 
       perSystem =
-        { pkgs, system, ... }:
+        { pkgs, ... }:
         let
           mkScript = pkgs.writeShellScriptBin;
           rustPkgs = pkgs.extend inputs.rust-overlay.overlays.default;
