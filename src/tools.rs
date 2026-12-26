@@ -90,7 +90,11 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
 
 /// The files the model is not to know about.
 #[derive(Clone)]
-pub struct Hidden(Gitignore);
+pub struct Hidden {
+    patterns: Gitignore,
+    /// Config files, which no pattern can show.
+    configs: Vec<PathBuf>,
+}
 
 impl Default for Hidden {
     fn default() -> Self {
@@ -111,7 +115,30 @@ impl Hidden {
             };
             builder.add_line(None, line)?;
         }
-        Ok(Self(builder.build()?))
+        Ok(Self {
+            patterns: builder.build()?,
+            configs: vec![config::FILE.into()],
+        })
+    }
+
+    /// Also hide a config file, under any name that leads to it.
+    pub fn hide_config(&mut self, path: PathBuf) {
+        self.configs.push(path);
+    }
+
+    /// Whether a path is one of the config files, by name or by identity.
+    fn is_config(&self, root: &Path, path: &Path) -> bool {
+        // Also covers a config file that doesn't exist yet.
+        let standard = path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(config::FILE));
+        // Only regular files are opened: opening a pipe would block.
+        standard
+            || path.is_file()
+                && self.configs.iter().any(|config| {
+                    let config = root.join(config);
+                    config.is_file() && same_file::is_same_file(path, config).unwrap_or(false)
+                })
     }
 
     /// Whether a path under root, or a directory it is in, is hidden.
@@ -124,7 +151,9 @@ impl Hidden {
         while let Some(part) = parts.next() {
             prefix.push(part);
             let is_dir = parts.peek().is_some() || root.join(&prefix).is_dir();
-            if self.0.matched(&prefix, is_dir).is_ignore() {
+            if self.is_config(root, &root.join(&prefix))
+                || self.patterns.matched(&prefix, is_dir).is_ignore()
+            {
                 return true;
             }
         }
@@ -685,7 +714,10 @@ fn clean_subject(subject: &str) -> String {
 /// Write a patchfile to .patches/<date>-<hash>.patchfile and return its name.
 fn store(root: &Path, patch: &str) -> Result<String> {
     // rig's own writes: hidden_files is only about what the model sees.
-    let none = Hidden(Gitignore::empty());
+    let none = Hidden {
+        patterns: Gitignore::empty(),
+        configs: Vec::new(),
+    };
     fs::create_dir_all(resolve(root, &none, ".patches")?)?;
     let name = format!(
         ".patches/{}-{:016x}.patchfile",
@@ -1066,6 +1098,38 @@ mod tests {
             assert_eq!(run_tool("search", args).unwrap(), "no matches", "{path}");
             assert!(patch_key(&root, &hidden, path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn config_files_cannot_be_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        for file in ["open", "real.toml", "sub/my.toml"] {
+            fs::write(root.join(file), "x\n").unwrap();
+        }
+        std::os::unix::fs::symlink("real.toml", root.join(".rig.toml")).unwrap();
+        std::os::unix::fs::symlink("sub/my.toml", root.join("link")).unwrap();
+        fs::hard_link(root.join("sub/my.toml"), root.join("hard")).unwrap();
+        let patterns = ["!.rig.toml", "!real.toml", "!my.toml"].map(String::from);
+        let mut hidden = Hidden::new(&patterns).unwrap();
+        hidden.hide_config("sub/my.toml".into());
+        for path in [
+            ".rig.toml",
+            "sub/.RIG.toml",
+            "real.toml",
+            "sub/my.toml",
+            "link",
+            "hard",
+        ] {
+            assert!(patch_key(&root, &hidden, path).is_err(), "{path}");
+        }
+        let found: Vec<_> = walk(&root, &hidden, &root)
+            .flatten()
+            .filter(|e| !e.path().is_dir())
+            .map(|e| relative(&root, e.path()))
+            .collect();
+        assert_eq!(found, ["open"]);
     }
 
     #[test]

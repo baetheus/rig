@@ -13,6 +13,7 @@ grep-searcher = "0.1"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 rustls-graviola = "0.4"
+same-file = "1"
 serde_json = "1"
 toml = "0.8"
 # No bundled crypto provider: main installs graviola, which needs no C compiler.

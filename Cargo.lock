@@ -714,6 +714,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "rustls-graviola",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

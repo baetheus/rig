@@ -28,6 +28,7 @@ rig [OPTIONS] [PROMPT]...
 | `-m`, `--model <NAME>` | Model to use |
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
+| `-c`, `--config <FILE>` | Read this [config file](#configuration) instead of `./.rig.toml` |
 | `--rounds <N>`, `--read-lines <N>`, … | Change a [limit](#limits) |
 | `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
 | `-h`, `--help` | Show help |
@@ -72,7 +73,11 @@ rig -u http://localhost:11434/v1 -m <model> "Summarize this project"
 ## Configuration
 
 Options are set with flags or in `./.rig.toml`, read from the directory you
-launch in. Flags take priority. 
+launch in. Flags take priority.
+
+`--config <FILE>` reads that file instead of `./.rig.toml`; the two are not
+combined. The file must exist, and what this section says about `.rig.toml`
+settings applies to it too.
 
 | Key | Description |
 | --- | --- |
@@ -110,7 +115,7 @@ questions = 20               # questions per ask call
 error_chars = 500            # characters shown of an unrecognized API error
 ```
 
-To protect your key from untrusted projects, a `base_url` from `.rig.toml` is
+To protect your key from untrusted projects, a `base_url` from the config file is
 refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key`
 in the file's `[gateway]` table.
 
@@ -132,6 +137,9 @@ exist, and `save` refuses to change them. Entries are file names or globs, with
 
 As in `.gitignore`, `!` can't show a file inside a hidden directory. Symlinks
 that lead to hidden files are hidden too.
+
+`.rig.toml` and the `--config` file are always hidden, even if `hidden_files`
+leaves them out or has a `!` entry for them. So are links to them.
 
 Setting `hidden_files` **replaces** the default list, so keep the default
 entries unless you mean to expose them. For example:
@@ -187,8 +195,8 @@ Add `.patches/` to your project's `.gitignore`.
   service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
 - A project's `.rig.toml` can replace the system prompt and `hidden_files`,
-  which can expose `.env` or the config file itself, so check it in projects you
-  don't trust, especially before using `--unattended`.
+  which can expose `.env` and other secrets, so check it in projects you don't
+  trust, especially before using `--unattended`.
 - This is not an OS-level sandbox.
 
 ## Limits

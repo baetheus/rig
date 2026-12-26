@@ -7,9 +7,14 @@ use clap::{
     Args, CommandFactory, FromArgMatches, Parser,
 };
 use serde::{Deserialize, Serialize};
-use std::{env, ffi::OsString, fs, io};
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
-/// The config file, read from the launch directory.
+/// The standard config file, read from the launch directory.
 pub const FILE: &str = ".rig.toml";
 
 /// What the tools can't see, unless the config file sets another list.
@@ -155,6 +160,9 @@ fn limit_parser() -> RangedU64ValueParser<usize> {
 pub struct Cli {
     #[command(flatten)]
     gateway: Gateway,
+    /// Read this config file instead of ./.rig.toml
+    #[arg(short, long, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[command(flatten, next_help_heading = "Limits")]
     limits: Limits,
     #[command(flatten)]
@@ -166,11 +174,12 @@ pub struct Cli {
 
 /// The help text after the generated sections.
 const NOTES: &str = "
-    A base_url from .rig.toml is refused when the API key comes from
+    A base_url from the config file is refused when the API key comes from
     --api-key, which is also visible in shell history and process listings.
     Tools act as if files matching hidden_files don't exist, and can't change
     them. It takes .gitignore patterns, ignoring case. Setting it replaces the
     default: [\".rig.toml\", \".env\", \".env.*\"]
+    .rig.toml and the --config file are always hidden.
 
 TOOLS (all file access is confined to the current directory):
     search                 Regex search with optional context lines    [asks once]
@@ -234,7 +243,8 @@ fn after_help() -> String {
     );
     let limits = row("read_lines = 400", "Any limit flag, with _ for -");
     format!(
-        "CONFIGURATION:\n    Options are also read from ./{FILE} if it exists. Flags win.\n    \
+        "CONFIGURATION:\n    Options are also read from ./{FILE} if it exists, or from the\n    \
+         --config file instead. Flags win.\n    \
          model and base_url are required, in the file or as flags.\n\n\
          {system}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}{NOTES}"
     )
@@ -276,18 +286,18 @@ fn parse_file(text: &str) -> Result<Settings> {
                 .take(span.start)
                 .filter(|&b| b == b'\n')
                 .count();
-            format!(" at line {}", newlines + 1)
+            format!(" at line {}: ", newlines + 1)
         });
-        anyhow!("invalid {FILE}{line}: {message}")
+        anyhow!("{}{message}", line.trim_start())
     })?;
     if let Some(patterns) = &settings.hidden_files {
-        Hidden::new(patterns).map_err(|e| anyhow!("invalid {FILE}: hidden_files: {e}"))?;
+        Hidden::new(patterns).map_err(|e| anyhow!("hidden_files: {e}"))?;
     }
     for (name, value) in toml::Table::try_from(settings.limits)? {
         let max = i64::from(u32::MAX);
         ensure!(
             value.as_integer().is_some_and(|v| (1..=max).contains(&v)),
-            "invalid {FILE}: limit {name} must be from 1 to {max}"
+            "limit {name} must be from 1 to {max}"
         );
     }
     // Empty strings count as unset.
@@ -303,13 +313,14 @@ fn parse_file(text: &str) -> Result<Settings> {
 }
 
 /// Flags take priority over the config file.
-fn merge(flags: Settings, file: Settings) -> Result<Settings> {
+fn merge(flags: Settings, file: Settings, path: &Path) -> Result<Settings> {
     let (flag, saved) = (flags.gateway, file.gateway);
     // An untrusted project must not be able to send your key elsewhere.
     if flag.api_key.is_some() && flag.base_url.is_none() && saved.base_url.is_some() {
+        let name = path.display();
         return Err(anyhow!(
-            "{FILE} sets base_url but the API key is from --api-key; \
-            pass --base-url, or set api_key under [gateway] in {FILE}"
+            "{name} sets base_url but the API key is from --api-key; \
+            pass --base-url, or set api_key under [gateway] in {name}"
         ));
     }
     Ok(Settings {
@@ -342,11 +353,14 @@ pub fn load() -> Result<(Config, String)> {
     let args: Vec<OsString> = env::args_os().collect();
     // clap exits by itself for --help, --version and bad arguments. This comes
     // first, so that they work even if the config file is broken.
-    Cli::parse_from(&args);
-    let file = match fs::read_to_string(FILE) {
-        Ok(text) => parse_file(&text)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-        Err(e) => return Err(anyhow!("could not read {FILE}: {e}")),
+    let flagged = Cli::parse_from(&args).config;
+    let path = flagged.clone().unwrap_or_else(|| FILE.into());
+    let name = path.display();
+    let file = match fs::read_to_string(&path) {
+        Ok(text) => parse_file(&text).map_err(|e| anyhow!("invalid {name}: {e}"))?,
+        // Only the standard file is optional.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && flagged.is_none() => Settings::default(),
+        Err(e) => return Err(anyhow!("could not read {name}: {e}")),
     };
     let cli = parse(&args, &file.limits)?;
     let flags = Settings {
@@ -358,7 +372,7 @@ pub fn load() -> Result<(Config, String)> {
         hidden_files,
         gateway,
         ..
-    } = merge(flags, file)?;
+    } = merge(flags, file, &path)?;
     let mut missing = Vec::new();
     if gateway.model.is_none() {
         missing.push("model under [gateway] (or --model)");
@@ -370,13 +384,15 @@ pub fn load() -> Result<(Config, String)> {
         return Err(anyhow!("missing required options: {}", missing.join(", ")));
     }
     let defaults = Config::default();
+    let mut hidden_files = match hidden_files {
+        Some(patterns) => Hidden::new(&patterns)?,
+        None => defaults.hidden_files,
+    };
+    hidden_files.hide_config(path);
     let config = Config {
         gateway,
         system_prompt: system_prompt.unwrap_or(defaults.system_prompt),
-        hidden_files: match hidden_files {
-            Some(patterns) => Hidden::new(&patterns)?,
-            None => defaults.hidden_files,
-        },
+        hidden_files,
         limits: cli.limits,
         mode: cli.mode,
     };
@@ -398,14 +414,14 @@ mod tests {
             model: Some("m".into()),
             ..Gateway::default()
         };
-        let merged = merge(flags(model), file()).unwrap();
+        let merged = merge(flags(model), file(), Path::new(FILE)).unwrap();
         assert_eq!(merged.gateway.model.as_deref(), Some("m"));
         assert_eq!(merged.gateway.api_key.as_deref(), Some("c"));
         let key = Gateway {
             api_key: Some("k".into()),
             ..Gateway::default()
         };
-        assert!(merge(flags(key), file()).is_err());
+        assert!(merge(flags(key), file(), Path::new(FILE)).is_err());
         assert!(parse_file("[gateway]\nmodle = 'a'").is_err());
         assert!(parse_file("[gateway]\nmodel = 1").is_err());
         assert!(parse_file("[gateway]\nmodel = ' '")
@@ -431,6 +447,7 @@ mod tests {
         let help = help();
         for text in [
             "--base-url <URL>",
+            "--config <FILE>",
             "base_url = \"..\"",
             "--rounds <N>",
             "[default: 40]",
