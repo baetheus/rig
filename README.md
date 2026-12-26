@@ -71,6 +71,10 @@ arguments or stdin.
   patch goes to stdout.
 - Failed requests are not retried, and reaching the `rounds` limit is an error.
 
+The system prompt is the same as in interactive mode, followed by a note on
+these limitations. Set `unattended_prompt` in a [config file](#configuration) to
+replace the note.
+
 Allowed files are sent to your API provider without review, so check what the
 directory holds first. It can only be turned on with the flag, not in a config
 file.
@@ -101,6 +105,7 @@ repository's `nix develop` shell loads one into the environment.
 | Key | Description |
 | --- | --- |
 | `system_prompt` | Optional; replaces the built-in system prompt. Goes before the tables |
+| `unattended_prompt` | Optional; replaces the built-in note added to the system prompt in [unattended mode](#unattended-mode). Goes before the tables |
 | `hidden_files` | Optional; more [files to hide](#hidden-files) from the tools. Goes before the tables |
 | `[gateway]` `model` | Required unless set by flag or variable |
 | `[gateway]` `base_url` | Required unless set by flag or variable |
@@ -111,6 +116,7 @@ Empty strings count as unset. Here is every option with its default:
 
 ```toml
 # system_prompt = "..."
+# unattended_prompt = "..."
 hidden_files = []  # added to the default hidden files
 
 [gateway]
@@ -226,8 +232,8 @@ Add `.patches/` to your project's `.gitignore`.
   still lead to one. Redirects are reported, not followed.
 - API redirects are not followed either.
 - `save` refuses to write inside `.git`.
-- A config file can replace the system prompt, show hidden files with `!`
-  entries and raise limits, so check one you didn't write before passing it to
+- A config file can replace the system and unattended prompts, show hidden files
+  with `!` entries and raise limits, so check one you didn't write before passing it to
   `--config`.
 - This is not an OS-level sandbox.
 

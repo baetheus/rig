@@ -32,6 +32,12 @@ const SYSTEM: &str = "You are a terse coding assistant. Keep replies brief, but 
     changes in one save. Only wait when a call needs an earlier result. \
     When requirements are unclear, put all your questions in one ask call.";
 
+/// Added to the system prompt in unattended mode, unless the config file sets
+/// another.
+const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
+    so make reasonable assumptions, and get_url is denied. The first successful save \
+    prints the patch and ends the session, so include every change in it.";
+
 /// The resolved configuration.
 pub struct Config {
     pub model: String,
@@ -39,6 +45,8 @@ pub struct Config {
     /// Empty if there is none.
     pub api_key: String,
     pub system_prompt: String,
+    /// Follows the system prompt in unattended mode.
+    pub unattended_prompt: String,
     pub hidden_files: Hidden,
     /// What the config file added to the hidden files.
     pub extra_hidden: Vec<String>,
@@ -55,6 +63,7 @@ impl Default for Config {
             base_url: String::new(),
             api_key: String::new(),
             system_prompt: SYSTEM.to_string(),
+            unattended_prompt: UNATTENDED.to_string(),
             hidden_files: Hidden::default(),
             extra_hidden: Vec::new(),
             file: None,
@@ -198,6 +207,10 @@ fn after_help() -> String {
         "system_prompt = \"..\"",
         "Replaces the built-in system prompt",
     );
+    let unattended = row(
+        "unattended_prompt = \"..\"",
+        "Replaces the built-in unattended addition",
+    );
     let hidden = row(
         "hidden_files = [\"..\"]",
         "More files and globs to hide from tools",
@@ -216,7 +229,7 @@ fn after_help() -> String {
          Options are read from flags, then RIG_MODEL, RIG_BASE_URL and RIG_API_KEY,\n    \
          then the --config file. No file is read without --config.\n    \
          model and base_url are required.\n\n\
-         {system}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}\n    \
+         {system}{unattended}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}\n    \
          A base_url from the config file is refused when the API key comes from\n    \
          --api-key or RIG_API_KEY. A key is only sent over plain http:// to this\n    \
          machine. --api-key is visible in shell history and process listings.\n\n    \
@@ -237,6 +250,7 @@ pub fn help() -> String {
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     system_prompt: Option<String>,
+    unattended_prompt: Option<String>,
     hidden_files: Option<Vec<String>>,
     gateway: Gateway,
     limits: Limits,
@@ -284,6 +298,7 @@ fn parse_file(text: &str) -> Result<Settings> {
         &mut settings.gateway.base_url,
         &mut settings.gateway.api_key,
         &mut settings.system_prompt,
+        &mut settings.unattended_prompt,
     ] {
         *value = value.take().filter(|v| !v.trim().is_empty());
     }
@@ -380,6 +395,9 @@ pub fn load() -> Result<(Config, String)> {
         base_url,
         api_key,
         system_prompt: file.system_prompt.unwrap_or_else(|| SYSTEM.to_string()),
+        unattended_prompt: file
+            .unattended_prompt
+            .unwrap_or_else(|| UNATTENDED.to_string()),
         hidden_files,
         extra_hidden,
         file: path,
@@ -463,6 +481,7 @@ mod tests {
             "--unattended",
             "--verbose",
             "hidden_files = [\"..\"]",
+            "unattended_prompt = \"..\"",
             "RIG_API_KEY",
             "id_ed25519*",
         ] {
@@ -482,6 +501,7 @@ mod tests {
             .and_then(|s| s.split("```").next());
         let settings = parse_file(example.unwrap()).unwrap();
         assert!(settings.system_prompt.is_none());
+        assert!(settings.unattended_prompt.is_none());
         assert_eq!(settings.hidden_files, Some(Vec::new()));
         let shown: toml::Table = toml::from_str(example.unwrap()).unwrap();
         let defaults = toml::Table::try_from(Limits::default()).unwrap();

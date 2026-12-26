@@ -10,11 +10,6 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Added to the system prompt in unattended mode.
-const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
-    so make reasonable assumptions, and get_url is denied. The first successful save \
-    prints the patch and ends the session, so include every change in it.";
-
 /// What came of answering a message.
 enum Outcome {
     /// One result per tool call. None means the model has finished.
@@ -34,7 +29,7 @@ impl Session {
     pub fn new(config: Config, root: PathBuf) -> Self {
         let mut system = config.system_prompt.clone();
         if config.mode.unattended {
-            system = format!("{system}\n\n{UNATTENDED}");
+            system = format!("{system}\n\n{}", config.unattended_prompt);
         }
         Self {
             history: vec![json!({"role": "system", "content": system})],
@@ -212,6 +207,18 @@ mod tests {
             })
             .collect();
         json!({"role": "assistant", "content": null, "tool_calls": calls})
+    }
+
+    #[test]
+    fn unattended_adds_its_prompt_to_the_system_prompt() {
+        let mut config = Config {
+            system_prompt: "base".into(),
+            unattended_prompt: "limits".into(),
+            ..Config::default()
+        };
+        config.mode.unattended = true;
+        let session = Session::new(config, PathBuf::new());
+        assert_eq!(session.history[0]["content"], "base\n\nlimits");
     }
 
     #[test]
