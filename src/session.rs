@@ -1,35 +1,23 @@
 //! The conversation, held in memory: API requests and tool calls.
 
 use crate::{limits::Limits, perms::{self, Decision}, tools, ui};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     error::Error,
-    fmt,
     io::{self, Read, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
+/// The system prompt, unless the config file sets another.
+pub const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
     To change files, call save with a subject and the edits. If the user accepts and applies it, \
     the program exits. \
     Each round of tool calls costs the user a review, so request every call you can \
     in a single response: for example, read all relevant files at once and put all \
     edits in one save. Only wait when a call needs an earlier result. \
     When requirements are unclear, ask all your questions in one clarify call.";
-
-/// The connection to the model timed out, so the request can be retried.
-#[derive(Debug)]
-struct TimedOut(String);
-
-impl fmt::Display for TimedOut {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Error for TimedOut {}
 
 /// Whether an error, or anything that caused it, is an I/O timeout.
 fn timed_out(error: &(dyn Error + 'static)) -> bool {
@@ -57,7 +45,14 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(base: String, key: String, model: String, root: PathBuf, limits: Limits) -> Self {
+    pub fn new(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        root: PathBuf,
+        limits: Limits,
+    ) -> Self {
         Self {
             perms: perms::Perms::default(),
             // Responses aren't streamed, so allow a long silence before giving up.
@@ -65,7 +60,7 @@ impl Session {
                 .timeout_connect(Duration::from_secs(limits.connect_timeout_secs as u64))
                 .timeout_read(Duration::from_secs(limits.response_timeout_secs as u64))
                 .build(),
-            history: vec![json!({"role": "system", "content": SYSTEM})],
+            history: vec![json!({"role": "system", "content": system})],
             base,
             key,
             model,
@@ -90,38 +85,25 @@ impl Session {
 
     /// Request messages and run their tool calls until the model is done.
     fn turn(&mut self) -> Result<()> {
-        for round in 1..=self.limits.rounds {
-            let msg = self.complete(round)?;
-            let (results, applied) = self.answer(&msg);
-            self.history.push(msg);
-            if applied {
-                io::stdout().flush().ok();
-                std::process::exit(0);
+        let mut round = 0;
+        loop {
+            // At the limit, the user can allow as many rounds again.
+            if round > 0 && round % self.limits.rounds == 0 {
+                let prompt = format!("\n{round} tool-calling rounds used. Continue? [y/N]: ");
+                ensure!(ui::ask(&prompt) == "y", "tool call limit reached");
             }
+            round += 1;
+            let msg = self.request(round)?;
+            let results = self.answer(&msg);
+            self.history.push(msg);
             if results.is_empty() {
                 return Ok(());
             }
             self.history.extend(results);
         }
-        Err(anyhow!("tool call limit reached"))
     }
 
-    /// Request the next message, offering to retry if the connection times out.
-    fn complete(&self, round: usize) -> Result<Value> {
-        loop {
-            let e = match self.request(round) {
-                Ok(msg) => return Ok(msg),
-                Err(e) => e,
-            };
-            let retry = e.downcast_ref::<TimedOut>().is_some_and(|t| {
-                ui::ask(&format!("{}\nRetry the request? [y/N]: ", ui::clean(&t.0))) == "y"
-            });
-            if !retry {
-                return Err(e);
-            }
-        }
-    }
-
+    /// Request the next message, offering to retry failures that may pass.
     fn request(&self, round: usize) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let mut req = self.agent.post(&url);
@@ -135,25 +117,36 @@ impl Session {
             let id = tools::content_hash(&self.root.display().to_string());
             body["prompt_cache_key"] = json!(format!("rig-{id:016x}"));
         }
-        let started = Instant::now();
-        let res: Value = match req.send_json(body) {
-            Ok(r) => {
-                // Read first, so a timeout isn't reported as invalid JSON.
-                let mut bytes = Vec::new();
-                r.into_reader()
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| self.failure(&e))?;
-                serde_json::from_slice(&bytes).context("no valid JSON from the server")?
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                return Err(anyhow!(ui::api_error(
-                    code,
-                    &r.into_string().unwrap_or_default(),
-                    self.limits.error_chars
-                )));
-            }
-            Err(ureq::Error::Transport(e)) => return Err(self.failure(&e)),
+        let failed = |e: &(dyn Error + 'static)| {
+            (format!("request to {} failed: {e}", self.base), timed_out(e))
         };
+        let (started, bytes) = loop {
+            let started = Instant::now();
+            // What went wrong, and whether sending again could help.
+            let (failure, transient) = match req.clone().send_json(&body) {
+                Ok(r) => {
+                    // Read first, so a timeout isn't reported as invalid JSON.
+                    let mut bytes = Vec::new();
+                    let read = r.into_reader().read_to_end(&mut bytes);
+                    match read {
+                        Ok(_) => break (started, bytes),
+                        Err(e) => failed(&e),
+                    }
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let body = r.into_string().unwrap_or_default();
+                    let failure = ui::api_error(code, &body, self.limits.error_chars);
+                    (failure, code == 429 || code >= 500)
+                }
+                Err(ureq::Error::Transport(e)) => failed(&e),
+            };
+            let retry = transient
+                && ui::ask(&format!("{}\nRetry the request? [y/N]: ", ui::clean(&failure))) == "y";
+            if !retry {
+                return Err(anyhow!(failure));
+            }
+        };
+        let res: Value = serde_json::from_slice(&bytes).context("no valid JSON from the server")?;
         ui::metadata(&res["usage"], self.prompts, round, started.elapsed());
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
@@ -162,18 +155,9 @@ impl Session {
         Ok(msg.clone())
     }
 
-    fn failure(&self, error: &(dyn Error + 'static)) -> anyhow::Error {
-        let text = format!("request to {} failed: {error}", self.base);
-        if timed_out(error) {
-            TimedOut(text).into()
-        } else {
-            anyhow!(text)
-        }
-    }
-
-    /// Show a message and run its calls. Returns one result per call, and
-    /// whether a patch was applied.
-    fn answer(&mut self, msg: &Value) -> (Vec<Value>, bool) {
+    /// Show a message and run its calls. Returns one result per call, or exits
+    /// if a patch is applied.
+    fn answer(&mut self, msg: &Value) -> Vec<Value> {
         let calls = msg["tool_calls"]
             .as_array()
             .map(Vec::as_slice)
@@ -217,7 +201,6 @@ impl Session {
             .collect();
         let mut answers = ui::clarify(&questions).into_iter();
 
-        let mut applied = false;
         let results = calls
             .iter()
             .zip(parsed)
@@ -241,9 +224,6 @@ impl Session {
                         if decision == Decision::Deny {
                             return Ok("Permission denied by user.".into());
                         }
-                        if applied {
-                            return Ok("Skipped: a patch was applied and rig is exiting.".into());
-                        }
                         if name == "save" {
                             let (out, done) =
                                 tools::save(&self.root, &self.model, &args, |patch| {
@@ -252,7 +232,10 @@ impl Session {
                                     }
                                     tools::choose(patch)
                                 })?;
-                            applied = done;
+                            if done {
+                                io::stdout().flush().ok();
+                                std::process::exit(0);
+                            }
                             return Ok(out);
                         }
                         if decision == Decision::Always {
@@ -271,7 +254,7 @@ impl Session {
         if let Some(text) = text {
             ui::response(text);
         }
-        (results, applied)
+        results
     }
 }
 

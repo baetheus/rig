@@ -1,9 +1,9 @@
-use crate::tools;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, IsTerminal},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// Make control and text-direction characters visible, so untrusted text can't
@@ -84,12 +84,11 @@ fn clarify_with(questions: &[String], mut read: impl FnMut(&str) -> Option<Strin
 
 /// Print the line that starts each response from the model.
 pub fn metadata(usage: &Value, prompt: usize, round: usize, elapsed: Duration) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    eprintln!("\n{}", header(now, usage, prompt, round, elapsed));
+    eprintln!("\n{}", header(Utc::now(), usage, prompt, round, elapsed));
 }
 
 /// Token counts include how many the provider served from its cache.
-fn header(now: u64, usage: &Value, prompt: usize, round: usize, elapsed: Duration) -> String {
+fn header(now: DateTime<Utc>, usage: &Value, prompt: usize, round: usize, elapsed: Duration) -> String {
     let tokens = match usage["prompt_tokens"].as_u64() {
         Some(input) => {
             let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
@@ -101,11 +100,8 @@ fn header(now: u64, usage: &Value, prompt: usize, round: usize, elapsed: Duratio
         None => "not reported".into(),
     };
     format!(
-        "[{} {:02}:{:02}:{:02} UTC | prompt {prompt}, round {round} | {:.1}s | tokens: {tokens}]",
-        tools::date(now / 86_400),
-        now / 3600 % 24,
-        now / 60 % 60,
-        now % 60,
+        "[{} UTC | prompt {prompt}, round {round} | {:.1}s | tokens: {tokens}]",
+        now.format("%Y-%m-%d %H:%M:%S"),
         elapsed.as_secs_f64(),
     )
 }
@@ -177,7 +173,7 @@ mod tests {
 
     #[test]
     fn response_header() {
-        let now = 19_782 * 86_400 + 3_661;
+        let now = DateTime::from_timestamp(19_782 * 86_400 + 3_661, 0).unwrap();
         let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
         assert_eq!(
             header(now, &usage, 2, 3, Duration::from_millis(1500)),

@@ -51,7 +51,7 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 
 Enter one prompt per line. Applying a patch exits the program.
 
-If the connection to the model times out, rig offers to retry the last request. If you decline, or the request fails in any other way, the turn is dropped from the history. The conversation is held in memory and is gone when rig exits.
+If the connection to the model times out, or the provider returns HTTP 429 or a 5xx error, rig offers to retry the last request. If you decline, or the request fails in any other way, the turn is dropped from the history. When a prompt reaches the `rounds` limit, rig asks whether to continue for as many rounds again. The conversation is held in memory and is gone when rig exits.
 
 | Command | Description |
 | --- | --- |
@@ -87,7 +87,39 @@ Options are set with flags or in `./.rig.toml`, read from the directory you laun
 | `model` | Required unless `--model` is given |
 | `base_url` | Required unless `--base-url` is given |
 | `api_key` | Optional; set it if your provider needs one |
+| `system_prompt` | Optional; replaces the built-in system prompt |
 | `[limits]` | Table of [limits](#limits) |
+
+Empty strings count as unset. Here is every option with its default:
+
+```toml
+model = ""     # required
+base_url = ""  # required
+api_key = ""
+system_prompt = """\
+You are a coding assistant. Paths are relative to the project root. \
+To change files, call save with a subject and the edits. If the user accepts and applies it, \
+the program exits. \
+Each round of tool calls costs the user a review, so request every call you can \
+in a single response: for example, read all relevant files at once and put all \
+edits in one save. Only wait when a call needs an earlier result. \
+When requirements are unclear, ask all your questions in one clarify call."""
+
+[limits]
+rounds = 40                  # tool-calling rounds before asking to continue
+output_bytes = 40000         # output per search, read, list_tree or get_url
+read_lines = 400             # lines per read
+read_line_chars = 500        # characters per line in read
+read_file_bytes = 5000000    # read refuses files of this size or larger
+list_entries = 1000          # entries per list_tree
+search_context_lines = 20    # lines before or after each search match
+search_line_chars = 300      # characters per line in search
+url_timeout_secs = 30        # get_url timeout
+connect_timeout_secs = 30    # API connection timeout
+response_timeout_secs = 600  # API timeout without data
+questions = 20               # questions per clarify call
+error_chars = 500            # characters shown of an unrecognized API error
+```
 
 To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file.
 
@@ -123,16 +155,15 @@ When several calls are waiting, you can answer `y` to allow all, `p` to pick one
 ## How edits work
 
 1. The model calls `save` with a subject and text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
-2. rig checks that the patch applies, then shows you the model's chat text and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
+2. rig checks the edits, then shows you the model's chat text and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
 3. You choose what to do:
-   - `a` applies it, and rig exits.
+   - `y` applies it, and rig exits.
    - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching your files.
-   - `b` saves and applies it, and rig exits.
-   - `r` (the default) rejects it, with an optional message to the model.
+   - `N` (the default) rejects it, with an optional message to the model.
 
    Without a terminal, nothing is written. If anything fails, the model is told and the conversation continues.
 
-Patches are built with [`diffy`](https://crates.io/crates/diffy) and applied in memory. Files are written only after every change in the patch has applied, and existing files keep their permissions. A patch is rejected if it no longer matches the files exactly, including line numbers, or isn't in the format `save` writes. Deleting and renaming files are not supported.
+Edits are made in memory, and patches are formatted with [`diffy`](https://crates.io/crates/diffy). Before writing anything, rig checks every file in the patch: if any has changed in any way since the patch was made, or a new file now exists, nothing is written. Existing files keep their permissions. Deleting and renaming files are not supported.
 
 Add `.patches/` to your project's `.gitignore`.
 
@@ -142,41 +173,19 @@ Add `.patches/` to your project's `.gitignore`.
 - File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always". Always allowing `list_tree` lets the model list file names without asking.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
+- A project's `.rig.toml` can replace the system prompt, so check it in projects you don't trust.
 - This is not an OS-level sandbox.
 
 ## Limits
 
-| Key | Limit | Default |
-| --- | --- | --- |
-| `rounds` | Tool-calling rounds per prompt | 40 |
-| `output_bytes` | Output per `search`, `read`, `list_tree` or `get_url` call | 40000 |
-| `read_lines` | Lines per `read` | 400 |
-| `read_line_chars` | Characters per line in `read` | 500 |
-| `read_file_bytes` | `read` refuses files of this size or larger | 5000000 |
-| `list_entries` | Entries per `list_tree` | 1000 |
-| `search_context_lines` | Lines before or after each `search` match | 20 |
-| `search_line_chars` | Characters per line in `search` | 300 |
-| `url_timeout_secs` | `get_url` timeout | 30 |
-| `connect_timeout_secs` | API connection timeout | 30 |
-| `response_timeout_secs` | API timeout without data | 600 |
-| `questions` | Questions per `clarify` call | 20 |
-| `error_chars` | Characters shown of an unrecognized API error | 500 |
-
-Values are whole numbers from 1 to 4294967295. Set them with flags:
+The [example config](#configuration) lists every limit and its default. Values are whole numbers from 1 to 4294967295. Set them with flags:
 
 ```sh
 rig --limit rounds=80,read_lines=1000
 rig --limit rounds=80 --limit read_lines=1000
 ```
 
-Or in `.rig.toml`, after the other keys. Flags win for each key.
-
-```toml
-[limits]
-rounds = 80
-read_lines = 1000
-```
-
+Or in the `[limits]` table of `.rig.toml`, after the other keys. Flags win for each key.
 Responses are not streamed.
 
 ## Token caching

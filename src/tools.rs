@@ -1,7 +1,7 @@
 use crate::limits::Limits;
 use crate::ui::{clean, read_answer};
 use anyhow::{bail, ensure, Context, Result};
-use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
+use chrono::Utc;
 use diffy::{DiffOptions, PatchFormatter};
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "clarify"];
@@ -216,7 +217,10 @@ pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String
             })
         }
         "list_tree" => {
-            let mut items = walk(&dir()?).flatten().skip(1);
+            // Leave out the directory itself, but not a file that was asked for.
+            let mut items = walk(&dir()?)
+                .flatten()
+                .filter(|e| e.depth() > 0 || e.file_type().is_some_and(|t| !t.is_dir()));
             let mut out: String = items
                 .by_ref()
                 .take(limits.list_entries)
@@ -248,21 +252,28 @@ pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String
             let end = (a["end"].as_u64().map_or(total, |e| e as usize))
                 .min(total)
                 .min(start.saturating_add(limits.read_lines - 1));
-            let mut out: String = text
-                .lines()
-                .enumerate()
-                .take(end)
-                .skip(start - 1)
-                .map(|(i, l)| {
-                    format!(
-                        "{:>5}\t{}\n",
-                        i + 1,
-                        l.chars().take(limits.read_line_chars).collect::<String>()
-                    )
-                })
-                .collect();
-            out.push_str(&format!("[lines {start}-{end} of {total}]"));
-            Ok(cap(out, limits.output_bytes))
+            if start > end {
+                return Ok(format!("[no lines in that range; the file has {total}]"));
+            }
+            let mut out = String::new();
+            let mut last = start - 1;
+            for l in text.lines().take(end).skip(start - 1) {
+                let shown: String = l.chars().take(limits.read_line_chars).collect();
+                let line = format!("{:>5}\t{shown}\n", last + 1);
+                if out.len() + line.len() > limits.output_bytes {
+                    // Stop at a whole line, unless not even one fits.
+                    if out.is_empty() {
+                        out = cap(line, limits.output_bytes) + "\n";
+                        last += 1;
+                    }
+                    break;
+                }
+                out.push_str(&line);
+                last += 1;
+            }
+            // Added after capping, so the file's length is never cut off.
+            out.push_str(&format!("[lines {start}-{last} of {total}]"));
+            Ok(out)
         }
         "get_url" => {
             let url = str_arg(a, "url")?;
@@ -297,8 +308,8 @@ pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String
 
 type Files = BTreeMap<String, (Option<String>, String)>;
 
-/// Turn the edits into a git-style diff, without writing anything.
-fn diff_edits(root: &Path, a: &Value) -> Result<String> {
+/// Work out what the edits would change, without writing anything.
+fn diff_edits(root: &Path, a: &Value) -> Result<Files> {
     // path -> (original, or None for a new file; edited)
     let mut files = Files::new();
     for e in a["edits"].as_array().context("missing 'edits'")? {
@@ -340,7 +351,7 @@ fn diff_edits(root: &Path, a: &Value) -> Result<String> {
         let binary = new.contains('\0') || orig.as_ref().is_some_and(|o| o.contains('\0'));
         ensure!(!binary, "{path}: binary content");
     }
-    Ok(render(&files))
+    Ok(files)
 }
 
 /// Make the subject a single line that contains no diff syntax markers.
@@ -365,33 +376,17 @@ fn clean_subject(subject: &str) -> String {
     out
 }
 
-/// The UTC calendar date, given the number of days since 1970-01-01.
-pub fn date(days: u64) -> String {
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// 64-bit FNV-1a. It names files and is not a security measure.
+/// Names patchfiles and cache keys. It is not a security measure.
 pub fn content_hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
 }
 
 /// Write a patchfile to .patches/<date>-<hash>.patchfile and return its name.
 fn store(root: &Path, patch: &str) -> Result<String> {
     fs::create_dir_all(resolve(root, ".patches")?)?;
-    let days = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400;
     let name = format!(
         ".patches/{}-{:016x}.patchfile",
-        date(days),
+        Utc::now().format("%Y-%m-%d"),
         content_hash(patch)
     );
     let full = resolve(root, &name)?;
@@ -415,20 +410,18 @@ fn store(root: &Path, patch: &str) -> Result<String> {
 pub enum Choice {
     Apply,
     Save,
-    Both,
     Reject(String),
 }
 
 pub fn choose(patch: &str) -> Choice {
     eprintln!("\n{}", clean(patch));
     // With no one to ask, write nothing.
-    let Some(answer) = read_answer("[a]pply, [s]ave patchfile, [b]oth, or [R]eject: ") else {
+    let Some(answer) = read_answer("Apply? [y]es / [s]ave patchfile only / [N]o: ") else {
         return Choice::Reject("no one was available to confirm it".into());
     };
     match answer.to_lowercase().as_str() {
-        "a" => Choice::Apply,
+        "y" => Choice::Apply,
         "s" => Choice::Save,
-        "b" | "y" => Choice::Both,
         _ => Choice::Reject(read_answer("Message to the assistant (optional): ").unwrap_or_default()),
     }
 }
@@ -443,38 +436,24 @@ pub fn save(
 ) -> Result<(String, bool)> {
     let subject = clean_subject(str_arg(a, "subject")?);
     ensure!(!subject.is_empty(), "'subject' is empty");
-    let diff = diff_edits(root, a)?;
-    plan(root, &diff)?;
+    let files = diff_edits(root, a)?;
     let model = model.replace(char::is_control, "");
-    let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{diff}");
-    let (keep, run) = match choose(&patch) {
-        Choice::Apply => (false, true),
-        Choice::Save => (true, false),
-        Choice::Both => (true, true),
-        Choice::Reject(why) if why.is_empty() => {
-            return Ok(("User rejected the patch.".into(), false))
+    let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{}", render(&files));
+    let result = match choose(&patch) {
+        Choice::Apply => {
+            apply(root, &files).context("could not apply the patch")?;
+            eprintln!("Patch applied.");
+            return Ok(("Patch applied.".into(), true));
         }
-        Choice::Reject(why) => return Ok((format!("User rejected the patch: {why}"), false)),
+        Choice::Save => {
+            let name = store(root, &patch)?;
+            eprintln!("Patch saved to {name}");
+            format!("User saved the patch to {name} without applying it. Files are unchanged.")
+        }
+        Choice::Reject(why) if why.is_empty() => "User rejected the patch.".into(),
+        Choice::Reject(why) => format!("User rejected the patch: {why}"),
     };
-    let name = if keep {
-        Some(store(root, &patch)?)
-    } else {
-        None
-    };
-    if let Some(name) = &name {
-        eprintln!("Patch saved to {name}");
-    }
-    if run {
-        // This checks again, in case files changed while the user was deciding.
-        apply(root, &diff).context("could not apply the patch")?;
-        eprintln!("Patch applied.");
-        return Ok(("Patch applied.".into(), true));
-    }
-    let name = name.unwrap_or_default();
-    Ok((
-        format!("User saved the patch to {name} without applying it. Files are unchanged."),
-        false,
-    ))
+    Ok((result, false))
 }
 
 /// Format changes as a git-style patch.
@@ -499,43 +478,19 @@ fn render(files: &Files) -> String {
     out
 }
 
-/// Apply a patch in memory, without writing anything.
-fn plan(root: &Path, patch: &str) -> Result<Files> {
-    let mut files = Files::new();
-    for file in PatchSet::parse(patch, ParseOptions::gitdiff()) {
-        let file = file.context("invalid patch")?;
-        let (name, create) = match file.operation() {
-            FileOperation::Create(name) => (name, true),
-            FileOperation::Modify { modified, .. } => (modified, false),
-            _ => bail!("deleting and renaming files are not supported"),
-        };
-        let path = name.strip_prefix("b/").context("invalid patch path")?;
-        // A patchfile is untrusted: every path must stay inside the project.
-        ensure!(patch_key(root, path)? == path, "{path}: not a normalized path");
+fn apply(root: &Path, files: &Files) -> Result<()> {
+    // The user may have taken a while, so check every file before writing any.
+    for (path, (orig, _)) in files {
+        // A symlink may have appeared, which would redirect the write.
+        ensure!(patch_key(root, path)? == *path, "{path}: now points elsewhere");
         let full = root.join(path);
-        let orig = if create {
-            ensure!(!full.exists(), "{path}: already exists");
-            None
-        } else {
-            Some(fs::read_to_string(full).with_context(|| format!("cannot read {path}"))?)
+        let unchanged = match orig {
+            Some(orig) => fs::read_to_string(full).is_ok_and(|now| now == *orig),
+            None => !full.exists(),
         };
-        let hunks = file.patch().as_text().context("binary patch")?;
-        let new = diffy::apply(orig.as_deref().unwrap_or(""), hunks)
-            .with_context(|| format!("{path}: patch does not apply"))?;
-        files.insert(path.to_string(), (orig, new));
+        ensure!(unchanged, "{path}: changed since the patch was made; call save again");
     }
-    // diffy skips unrecognized text and relocates hunks. Diffing the result
-    // again ensures that what the user is shown is exactly what would change.
-    ensure!(
-        render(&files) == patch,
-        "patch is stale or malformed; call save again"
-    );
-    Ok(files)
-}
-
-fn apply(root: &Path, patch: &str) -> Result<()> {
-    // Every file is patched in memory before the first one is written.
-    for (path, (orig, new)) in plan(root, patch)? {
+    for (path, (orig, new)) in files {
         let full = root.join(path);
         if orig.is_some() {
             // Writing in place keeps the file's permissions.
@@ -557,21 +512,65 @@ fn apply(root: &Path, patch: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn only_exact_patches_apply() {
+    fn only_unchanged_files_are_written() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let file = root.join("f");
-        fs::write(&file, "a\n\nb\n").unwrap();
-        let change = (Some("a\n\nb\n".into()), "a\n\nb\nc\n".into());
-        let patch = render(&Files::from([("f".to_string(), change)]));
-        assert!(plan(&root, &format!("{patch}+ignored\n")).is_err());
-        apply(&root, &patch).unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "a\n\nb\nc\n");
-        assert!(plan(&root, &patch).is_err(), "must not append twice");
+        fs::write(root.join("f"), "a\n").unwrap();
+        fs::write(root.join("g"), "edited\n").unwrap();
+        let change = |old: &str| (Some(old.to_string()), "b\n".to_string());
+        let stale = Files::from([("f".into(), change("a\n")), ("g".into(), change("a\n"))]);
+        assert!(apply(&root, &stale).is_err());
+        assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "a\n");
+        let existing = Files::from([("f".into(), (None, "b\n".into()))]);
+        assert!(apply(&root, &existing).is_err());
+        let outside = Files::from([("../x".into(), (None, "x\n".into()))]);
+        assert!(apply(&root, &outside).is_err());
         assert!(patch_key(&root, ".git/hooks/pre-commit").is_err());
+    }
+
+    #[test]
+    fn rendered_patches_can_be_read_back() {
+        let files = Files::from([
+            ("a b.sh".into(), (Some("one\n\ntwo".into()), "one\n\nthree".into())),
+            ("sub/new.txt".into(), (None, "hi\n".into())),
+            ("empty".into(), (None, String::new())),
+        ]);
+        let patch = render(&files);
+        let mut read = Files::new();
+        for file in PatchSet::parse(&patch, ParseOptions::gitdiff()) {
+            let file = file.unwrap();
+            let name = match file.operation() {
+                FileOperation::Create(name) => name,
+                FileOperation::Modify { modified, .. } => modified,
+                _ => panic!("unexpected operation"),
+            };
+            let path = name.strip_prefix("b/").unwrap();
+            let orig = files[path].0.clone();
+            let hunks = file.patch().as_text().unwrap();
+            let new = diffy::apply(orig.as_deref().unwrap_or(""), hunks).unwrap();
+            read.insert(path.to_string(), (orig, new));
+        }
+        assert_eq!(read, files);
+    }
+
+    #[test]
+    fn read_and_list_report_what_they_show() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("f"), "a\nb\nc\n").unwrap();
+        let limits = Limits { output_bytes: 20, ..Limits::default() };
+        let read = |args: Value| run(&root, "read", &args, &limits).unwrap();
+        assert_eq!(read(json!({"path": "f"})), "    1\ta\n    2\tb\n[lines 1-2 of 3]");
+        assert_eq!(
+            read(json!({"path": "f", "start": 10})),
+            "[no lines in that range; the file has 3]"
+        );
+        let listed = run(&root, "list_tree", &json!({"path": "f"}), &limits).unwrap();
+        assert_eq!(listed, "f\n");
     }
 
     #[test]
@@ -580,8 +579,6 @@ mod tests {
         for marker in ["---", "+++", "@@", "diff", "\n"] {
             assert!(!subject.contains(marker), "{subject}");
         }
-        assert_eq!(date(0), "1970-01-01");
-        assert_eq!(date(19_782), "2024-02-29");
     }
 
     #[test]
@@ -612,11 +609,8 @@ mod tests {
             .unwrap()
             .path();
         assert_eq!(fs::read_to_string(stored).unwrap(), shown);
-        let patch = shown
-            .strip_prefix("Subject: Update\nOrigin: rig:m\n\n")
-            .unwrap()
-            .to_string();
-        assert!(save(&root, "m", &args, |_| Choice::Both).unwrap().1);
+        assert!(shown.starts_with("Subject: Update\nOrigin: rig:m\n\ndiff --git "));
+        assert!(save(&root, "m", &args, |_| Choice::Apply).unwrap().1);
         assert_eq!(
             fs::read_to_string(root.join("a b.sh")).unwrap(),
             "one\nthree"
@@ -634,8 +628,5 @@ mod tests {
                 & 0o111,
             0
         );
-        assert!(plan(&root, &patch).is_err(), "stale patch must fail");
-        let evil = "diff --git a/../x b/../x\nnew file mode 100644\n--- /dev/null\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n";
-        assert!(apply(&root, evil).is_err());
     }
 }

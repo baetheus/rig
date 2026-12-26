@@ -5,14 +5,16 @@ mod tools;
 mod ui;
 
 use anyhow::{anyhow, Result};
-use clap::{builder::NonEmptyStringValueParser, Parser};
+use clap::{builder::NonEmptyStringValueParser, Args, Parser};
 use limits::Limits;
+use serde::{Deserialize, Deserializer};
 use session::Session;
-use std::{env, fs, io::{self, IsTerminal, Read, Write}};
+use std::{collections::BTreeMap, env, fs, io::{self, IsTerminal, Read, Write}};
 
 const CONFIG: &str = ".rig.toml";
 
-const HELP: &str = "\
+/// The help text up to the table of limits.
+const USAGE: &str = "\
 rig - a minimal AI coding harness for Chat Completions APIs
 
 USAGE:
@@ -39,25 +41,16 @@ CONFIGURATION:
         model = \"<name>\"       Required unless --model is given
         base_url = \"<url>\"     Required unless --base-url is given
         api_key = \"<key>\"      Optional
+        system_prompt = \"..\"   Optional; replaces the built-in system prompt
 
         [limits]               Optional; must come after the keys above
         rounds = 80
 
 LIMITS (defaults):
-    rounds=40                  Tool-calling rounds per prompt
-    output_bytes=40000         Output per search, read, list_tree or get_url
-    read_lines=400             Lines per read
-    read_line_chars=500        Characters per line in read
-    read_file_bytes=5000000    read refuses files of this size or larger
-    list_entries=1000          Entries per list_tree
-    search_context_lines=20    Lines before or after each search match
-    search_line_chars=300      Characters per line in search
-    url_timeout_secs=30        get_url timeout
-    connect_timeout_secs=30    API connection timeout
-    response_timeout_secs=600  API timeout without data
-    questions=20               Questions per clarify call
-    error_chars=500            Characters shown of an unrecognized API error
+";
 
+/// The help text after the table of limits.
+const NOTES: &str = "
     A base_url from .rig.toml is refused when the API key comes from
     --api-key. Tools cannot access .rig.toml or .env files.
 
@@ -81,33 +74,44 @@ TOOLS (all file access is confined to the current directory):
     a always allows their tools. Each always-allowed call is noted as it runs.
     Each response starts with its UTC time, prompt and round numbers, elapsed
     time and token counts. A patch is shown with the chat text,
-    then you choose: a (apply), s (save patchfile), b (both) or r (reject, with
-    an optional message). After a patch is applied, the program exits. rig writes
-    no other files.
+    then you choose: y (apply), s (save patchfile without applying) or N (reject,
+    with an optional message). After a patch is applied, the program exits. rig
+    writes no other files.
 
-    If a request to the model times out, rig offers to retry it.
+    If a request to the model times out, or gets HTTP 429 or 5xx, rig offers to
+    retry it. At the rounds limit, rig asks whether to continue.
 
 EXAMPLES:
-    rig \"What is the temperature in Spain?\"
-    echo \"What is the temperature in Spain?\" | rig
+    rig \"Where is the config parsed?\"
+    cat build.log | rig \"why did this fail?\"
+    rig \"Summarize this project\" > summary.md
     cat src/main.rs | rig explain this file
     rig -u <url> -k <key> -m <name>
     rig -u http://localhost:11434/v1 -m <name>
 ";
 
-struct Config { base: String, key: String, model: String, prompt: String, limits: Limits }
+fn help() -> String {
+    let limits: String = Limits::TABLE
+        .iter()
+        .map(|(name, default, text)| format!("    {:<27}{text}\n", format!("{name}={default}")))
+        .collect();
+    format!("{USAGE}{limits}{NOTES}")
+}
+
+struct Config {
+    base: String,
+    key: String,
+    model: String,
+    system: String,
+    prompt: String,
+    limits: Limits,
+}
 
 #[derive(Parser)]
-#[command(name = "rig", version, override_help = HELP, args_override_self = true)]
+#[command(name = "rig", version, override_help = help(), args_override_self = true)]
 struct Cli {
-    #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
-    model: Option<String>,
-    #[arg(short = 'u', long, value_parser = NonEmptyStringValueParser::new())]
-    base_url: Option<String>,
-    #[arg(short = 'k', long, value_parser = NonEmptyStringValueParser::new())]
-    api_key: Option<String>,
-    #[arg(long = "limit", value_name = "KEY=VALUE", value_delimiter = ',', value_parser = parse_limit)]
-    limits: Vec<(String, u64)>,
+    #[command(flatten)]
+    flags: Settings,
     /// The first word starts the prompt, and everything after it belongs to it.
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
@@ -123,42 +127,54 @@ fn parse_limit(text: &str) -> Result<(String, u64), String> {
 }
 
 /// Options from either the flags or the config file.
-#[derive(Default)]
+#[derive(Args, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Settings {
+    #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     model: Option<String>,
-    base: Option<String>,
-    key: Option<String>,
+    #[arg(short = 'u', long, value_parser = NonEmptyStringValueParser::new())]
+    base_url: Option<String>,
+    #[arg(short = 'k', long, value_parser = NonEmptyStringValueParser::new())]
+    api_key: Option<String>,
+    /// Only set in the config file.
+    #[arg(skip)]
+    system_prompt: Option<String>,
     /// Applied in order, so later entries win.
+    #[arg(long = "limit", value_name = "KEY=VALUE", value_delimiter = ',', value_parser = parse_limit)]
+    #[serde(deserialize_with = "limit_table")]
     limits: Vec<(String, u64)>,
 }
 
+/// The [limits] table of the config file, with each value checked.
+fn limit_table<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<(String, u64)>, D::Error> {
+    let table = BTreeMap::<String, u64>::deserialize(input)?;
+    for (name, value) in &table {
+        Limits::default().set(name, *value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(table.into_iter().collect())
+}
+
 fn parse_config(text: &str) -> Result<Settings> {
-    // Only the message: the full error quotes the line, which may hold the key.
-    let table: toml::Table = toml::from_str(text)
-        .map_err(|e| anyhow!("invalid {CONFIG}: {}", e.message()))?;
-    let mut settings = Settings::default();
-    for (name, value) in table {
-        let slot = match name.as_str() {
-            "model" => &mut settings.model,
-            "base_url" => &mut settings.base,
-            "api_key" => &mut settings.key,
-            "limits" => {
-                let limits = value.as_table()
-                    .ok_or_else(|| anyhow!("{name} in {CONFIG} must be a table"))?;
-                for (key, value) in limits {
-                    let number = value.as_integer().and_then(|n| u64::try_from(n).ok())
-                        .ok_or_else(|| anyhow!("limit {key} in {CONFIG} must be a positive integer"))?;
-                    Limits::default().set(key, number)
-                        .map_err(|e| anyhow!("{e} in {CONFIG}"))?;
-                    settings.limits.push((key.clone(), number));
-                }
-                continue;
-            }
-            _ => return Err(anyhow!("unknown key '{name}' in {CONFIG}")),
+    let mut settings: Settings = toml::from_str(text).map_err(|e| {
+        // Neither the line nor the bad value is quoted: either may be the key.
+        let message = match e.message().rsplit_once(", expected ") {
+            Some((found, expected)) if found.starts_with("invalid ") => format!("expected {expected}"),
+            _ => e.message().to_string(),
         };
-        let text = value.as_str()
-            .ok_or_else(|| anyhow!("{name} in {CONFIG} must be a string"))?;
-        *slot = Some(text.to_string()).filter(|v| !v.trim().is_empty());
+        let line = e.span().map_or(String::new(), |span| {
+            let newlines = text.bytes().take(span.start).filter(|&b| b == b'\n').count();
+            format!(" at line {}", newlines + 1)
+        });
+        anyhow!("invalid {CONFIG}{line}: {message}")
+    })?;
+    // Empty strings count as unset.
+    for value in [
+        &mut settings.model,
+        &mut settings.base_url,
+        &mut settings.api_key,
+        &mut settings.system_prompt,
+    ] {
+        *value = value.take().filter(|v| !v.trim().is_empty());
     }
     Ok(settings)
 }
@@ -166,72 +182,62 @@ fn parse_config(text: &str) -> Result<Settings> {
 /// Flags take priority over the config file.
 fn merge(flags: Settings, file: Settings) -> Result<Settings> {
     // An untrusted project must not be able to send your key elsewhere.
-    if flags.key.is_some() && flags.base.is_none() && file.base.is_some() {
+    if flags.api_key.is_some() && flags.base_url.is_none() && file.base_url.is_some() {
         return Err(anyhow!("{CONFIG} sets base_url but the API key is from --api-key; \
             pass --base-url, or set api_key in {CONFIG}"));
     }
     Ok(Settings {
         model: flags.model.or(file.model),
-        base: flags.base.or(file.base),
-        key: flags.key.or(file.key),
+        base_url: flags.base_url.or(file.base_url),
+        api_key: flags.api_key.or(file.api_key),
+        system_prompt: flags.system_prompt.or(file.system_prompt),
         limits: file.limits.into_iter().chain(flags.limits).collect(),
     })
 }
 
 fn configure(cli: Cli) -> Result<Config> {
     let prompt = cli.prompt.join(" ");
-    let flags = Settings {
-        model: cli.model,
-        base: cli.base_url,
-        key: cli.api_key,
-        limits: cli.limits,
-    };
-
     let file = match fs::read_to_string(CONFIG) {
         Ok(text) => parse_config(&text)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
         Err(e) => return Err(anyhow!("could not read {CONFIG}: {e}")),
     };
-    let Settings { model, base, key, limits: overrides } = merge(flags, file)?;
+    let Settings { model, base_url, api_key, system_prompt, limits: overrides } =
+        merge(cli.flags, file)?;
     let mut limits = Limits::default();
     for (name, value) in overrides {
         limits.set(&name, value)?;
     }
     let mut missing = Vec::new();
     if model.is_none() { missing.push("model (or --model)"); }
-    if base.is_none() { missing.push("base_url (or --base-url)"); }
+    if base_url.is_none() { missing.push("base_url (or --base-url)"); }
     if !missing.is_empty() {
         return Err(anyhow!("missing required options: {}", missing.join(", ")));
     }
     Ok(Config {
-        base: base.unwrap_or_default(),
-        key: key.unwrap_or_default(),
+        base: base_url.unwrap_or_default(),
+        key: api_key.unwrap_or_default(),
         model: model.unwrap_or_default(),
+        system: system_prompt.unwrap_or_else(|| session::SYSTEM.to_string()),
         prompt,
         limits,
     })
 }
 
-fn report(result: Result<()>) {
-    if let Err(e) = result {
-        ui::error(&format!("{e:#}"));
-    }
-}
-
 fn main() -> Result<()> {
     // clap exits by itself for --help, --version and bad arguments.
-    let Config { base, key, model, mut prompt, limits } = match configure(Cli::parse()) {
+    let Config { base, key, model, system, mut prompt, limits } = match configure(Cli::parse()) {
         Ok(config) => config,
         Err(e) => {
             ui::error(&e.to_string());
-            eprintln!("\n{HELP}");
+            eprintln!("\n{}", help());
             std::process::exit(2);
         }
     };
     let root = env::current_dir()?.canonicalize()?;
     let banner = format!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
         ui::clean(&model), ui::clean(&base), root.display());
-    let mut session = Session::new(base, key, model, root, limits);
+    let mut session = Session::new(base, key, model, system, root, limits);
 
     let piped = !io::stdin().is_terminal();
     if piped {
@@ -261,11 +267,15 @@ fn main() -> Result<()> {
         if io::stdin().read_line(&mut input)? == 0 || input.trim() == "/exit" { break; }
         match input.trim() {
             "" => continue,
-            "/help" => { print!("{HELP}"); continue; }
+            "/help" => { print!("{}", help()); continue; }
             c if c.starts_with('/') && !c.contains(char::is_whitespace) && c.matches('/').count() == 1 => {
                 println!("unknown command {}; try /help", ui::clean(c));
             }
-            prompt => report(session.send(prompt)),
+            prompt => {
+                if let Err(e) = session.send(prompt) {
+                    ui::error(&format!("{e:#}"));
+                }
+            }
         }
     }
     Ok(())
@@ -281,11 +291,28 @@ mod tests {
         let flags = Settings { model: Some("m".into()), ..Settings::default() };
         let merged = merge(flags, file()).unwrap();
         assert_eq!(merged.model.as_deref(), Some("m"));
-        assert_eq!(merged.key.as_deref(), Some("c"));
-        let flags = Settings { key: Some("k".into()), ..Settings::default() };
+        assert_eq!(merged.api_key.as_deref(), Some("c"));
+        let flags = Settings { api_key: Some("k".into()), ..Settings::default() };
         assert!(merge(flags, file()).is_err());
         assert!(parse_config("modle = 'a'").is_err());
         assert!(parse_config("model = 1").is_err());
+        assert!(parse_config("model = ' '").unwrap().model.is_none());
+        let error = parse_config("\napi_key = 12345").err().unwrap().to_string();
+        assert!(error.contains("line 2") && !error.contains("12345"), "{error}");
+    }
+
+    #[test]
+    fn readme_example_shows_the_defaults() {
+        let readme = include_str!("../README.md");
+        let example = readme.split("```toml\n").nth(1).and_then(|s| s.split("```").next());
+        let settings = parse_config(example.unwrap()).unwrap();
+        assert_eq!(settings.system_prompt.as_deref(), Some(session::SYSTEM));
+        let shown: BTreeMap<String, u64> = settings.limits.into_iter().collect();
+        let defaults: BTreeMap<String, u64> = Limits::TABLE
+            .iter()
+            .map(|&(name, default, _)| (name.to_string(), default as u64))
+            .collect();
+        assert_eq!(shown, defaults);
     }
 
     #[test]
@@ -295,9 +322,8 @@ mod tests {
         ).unwrap();
         assert_eq!(cli.prompt, ["say", "--limit"]);
         let file = parse_config("[limits]\nrounds = 9\nlist_entries = 5").unwrap();
-        let flags = Settings { limits: cli.limits, ..Settings::default() };
         let mut limits = Limits::default();
-        for (name, value) in merge(flags, file).unwrap().limits {
+        for (name, value) in merge(cli.flags, file).unwrap().limits {
             limits.set(&name, value).unwrap();
         }
         assert_eq!((limits.rounds, limits.questions), (2, 3));
