@@ -103,7 +103,7 @@ the program exits. \
 Each round of tool calls costs the user a review, so request every call you can \
 in a single response: for example, read all relevant files at once and put all \
 edits in one save. Only wait when a call needs an earlier result. \
-When requirements are unclear, ask all your questions in one clarify call."""
+When requirements are unclear, put all your questions in one ask call."""
 
 [limits]
 rounds = 40                  # tool-calling rounds before asking to continue
@@ -117,7 +117,7 @@ search_line_chars = 300      # characters per line in search
 url_timeout_secs = 30        # get_url timeout
 connect_timeout_secs = 30    # API connection timeout
 response_timeout_secs = 600  # API timeout without data
-questions = 20               # questions per clarify call
+questions = 20               # questions per ask call
 error_chars = 500            # characters shown of an unrecognized API error
 ```
 
@@ -127,16 +127,16 @@ Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 
 ## Tools
 
-| Tool | What it does | Can be allowed "always" |
-| --- | --- | :---: |
-| `search` | Regex search, with optional context lines | yes |
-| `read` | Read a file or a range of lines | yes |
+| Tool | What it does | Permission |
+| --- | --- | --- |
+| `search` | Regex search, with optional context lines | once per pattern and path |
+| `read` | Read a file or a range of lines | once per file |
 | `save` | Propose edits as a patch to apply and/or save | you choose for each patch |
-| `list_tree` | List files | yes |
-| `get_url` | Fetch an `http(s)` URL | no |
-| `clarify` | Ask you a list of questions | needs no permission |
+| `list_tree` | List files | once per path |
+| `get_url` | Fetch an `http(s)` URL | every call |
+| `ask` | Ask you a list of questions | none needed |
 
-For `clarify`, rig lists every question, takes your answers one at a time, and lets you change any before submitting. They are sent along with the results of the other approved and denied calls.
+For `ask`, rig lists every question, takes your answers one at a time, and lets you change any before submitting. They are sent along with the results of the other approved and denied calls.
 
 `search` and `list_tree` respect `.gitignore` and skip hidden files.
 
@@ -144,13 +144,14 @@ For `clarify`, rig lists every question, takes your answers one at a time, and l
 
 When a tool asks, answer:
 
-- `y` to allow it once
-- `a` to always allow that tool until rig exits (where supported)
+- `y` to allow it
 - `N` (the default) to deny it
 
-When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. If every waiting call is a `read`, `search` or `list_tree`, you can also answer `a` to always allow those tools. Calls that are already allowed are listed before any that need permission. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
+For `read`, `search` and `list_tree`, a `y` lasts until rig exits, but only for the same target: the file for `read` (any line range), the path for `list_tree`, and the pattern and path for `search` (any context lines). Every `get_url` call needs its own approval, even for a URL you allowed before.
 
-"Always" grants are held in memory and are never written to disk.
+When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. Calls that are already allowed are listed before any that need permission. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
+
+Approvals are held in memory and are never written to disk.
 
 ## How edits work
 
@@ -170,7 +171,7 @@ Add `.patches/` to your project's `.gitignore`.
 ## Security notes
 
 - File contents and tool results you allow are sent to your API provider.
-- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always". Always allowing `list_tree` lets the model list file names without asking.
+- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search`. Repeats of an allowed call run without asking, and see the contents as they are then.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
 - A project's `.rig.toml` can replace the system prompt, so check it in projects you don't trust.

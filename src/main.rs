@@ -59,19 +59,20 @@ INTERACTIVE COMMANDS:
     /exit                  Quit (or press Ctrl-D)
 
 TOOLS (all file access is confined to the current directory):
-    search                 Regex search with optional context lines    [rememberable]
-    read                   Read a file or a range of lines             [rememberable]
+    search                 Regex search with optional context lines    [asks once]
+    read                   Read a file or a range of lines             [asks once]
     save                   Propose a patch to apply and/or save        [you choose]
-    list_tree              List files                                  [rememberable]
+    list_tree              List files                                  [asks once]
     get_url                Fetch an http(s) URL                        [asks every time]
-    clarify                Ask you a list of questions                 [no permission]
+    ask                    Ask you a list of questions                 [no permission]
 
-    Other than clarify and save, every tool asks first. Answer y (once), N (deny) or,
-    for rememberable tools, a (always, until rig exits).
+    Other than ask and save, every tool asks first. Answer y or N (deny). A y for
+    search, read or list_tree lasts until rig exits, for the same target only:
+    the file for read, the path for list_tree, and the pattern and path for
+    search. get_url needs a y for every call.
 
     When several calls need permission, answer y to allow all of them,
-    p to pick one by one, or N to deny all. If all of them are rememberable,
-    a always allows their tools. Each always-allowed call is noted as it runs.
+    p to pick one by one, or N to deny all. Calls already allowed are noted.
     Each response starts with its UTC time, prompt and round numbers, elapsed
     time and token counts. A patch is shown with the chat text,
     then you choose: y (apply), s (save patchfile without applying) or N (reject,

@@ -1,127 +1,132 @@
-use crate::ui::ask;
-use std::collections::BTreeSet;
+use crate::ui;
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+};
 
-/// Tools that are always allowed until rig exits. Nothing is stored on disk.
+/// What a yes covers: a tool, its search pattern if any, and its path.
+type Target = (String, Option<String>, PathBuf);
+
+/// None for calls that need approval every time.
+fn target(tool: &str, args: &Value) -> Option<Target> {
+    let pattern = match tool {
+        "search" => Some(args["pattern"].as_str()?.to_string()),
+        "read" | "list_tree" => None,
+        _ => return None,
+    };
+    // "./a" and "a" are the same file.
+    let path = Path::new(args["path"].as_str().unwrap_or("."))
+        .components()
+        .filter(|&c| c != Component::CurDir)
+        .collect();
+    Some((tool.to_string(), pattern, path))
+}
+
+/// Targets that are allowed until rig exits. Nothing is stored on disk.
 #[derive(Default)]
-pub struct Perms { always: BTreeSet<String> }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Decision {
-    Deny,
-    Once,
-    /// Covered by an "always" grant.
-    Always,
-}
-
-fn rememberable(tool: &str) -> bool {
-    matches!(tool, "read" | "search" | "list_tree")
-}
+pub struct Perms { granted: BTreeSet<Target> }
 
 impl Perms {
-    /// Takes (tool, summary) pairs and returns one decision for each.
-    pub fn approve(&mut self, calls: &[(&str, String)]) -> Vec<Decision> {
-        self.approve_with(calls, ask)
+    /// Takes (tool, arguments) pairs and returns whether each is allowed.
+    pub fn approve(&mut self, calls: &[(&str, &Value)]) -> Vec<bool> {
+        self.approve_with(calls, ui::choice)
     }
 
-    fn approve_with(&mut self, calls: &[(&str, String)], mut ask: impl FnMut(&str) -> String)
-        -> Vec<Decision> {
-        let mut decisions: Vec<Decision> = calls
-            .iter()
-            .map(|(t, _)| if self.always.contains(*t) { Decision::Always } else { Decision::Deny })
-            .collect();
-        let permitted: Vec<&str> = calls
-            .iter()
-            .zip(&decisions)
-            .filter(|(_, &d)| d == Decision::Always)
-            .map(|((_, line), _)| line.as_str())
-            .collect();
+    fn covers(&self, target: &Option<Target>) -> bool {
+        target.as_ref().is_some_and(|t| self.granted.contains(t))
+    }
+
+    fn approve_with(&mut self, calls: &[(&str, &Value)], mut choice: impl FnMut(&str) -> String)
+        -> Vec<bool> {
+        let targets: Vec<Option<Target>> = calls.iter().map(|&(t, a)| target(t, a)).collect();
+        let line = |i: usize| ui::summary(calls[i].0, calls[i].1);
+        let mut allowed: Vec<bool> = targets.iter().map(|t| self.covers(t)).collect();
+        let (permitted, pending): (Vec<usize>, Vec<usize>) =
+            (0..calls.len()).partition(|&i| allowed[i]);
         if !permitted.is_empty() {
             let s = if permitted.len() == 1 { "" } else { "s" };
             eprintln!("\n{} tool call{s} already permitted:", permitted.len());
-            for line in &permitted {
-                eprintln!("  {line}");
+            for &i in &permitted {
+                eprintln!("  {}", line(i));
             }
         }
-        let pending: Vec<usize> = (0..calls.len()).filter(|&i| decisions[i] == Decision::Deny).collect();
-        if pending.is_empty() { return decisions; }
+        if pending.is_empty() { return allowed; }
 
         if pending.len() > 1 {
             eprintln!("\n{} tool calls need permission:", pending.len());
             for (n, &i) in pending.iter().enumerate() {
-                eprintln!("  {}. {}", n + 1, calls[i].1);
+                eprintln!("  {}. {}", n + 1, line(i));
             }
-            // "Always" is only offered if every waiting call can be remembered.
-            let can_remember = pending.iter().all(|&i| rememberable(calls[i].0));
-            let prompt = if can_remember {
-                "Allow all? [y]es / [a]lways / [p]ick / [N]o: "
-            } else {
-                "Allow all? [y]es / [p]ick / [N]o: "
-            };
-            match ask(prompt).as_str() {
+            match choice("Allow all? [y]es / [p]ick / [N]o: ").as_str() {
                 "y" => {
-                    for &i in &pending { decisions[i] = Decision::Once; }
-                    return decisions;
-                }
-                "a" if can_remember => {
                     for &i in &pending {
-                        self.always.insert(calls[i].0.to_string());
-                        decisions[i] = Decision::Always;
+                        allowed[i] = true;
+                        self.granted.extend(targets[i].clone());
                     }
-                    return decisions;
+                    return allowed;
                 }
                 "p" => {}
-                _ => return decisions,
+                _ => return allowed,
             }
         }
 
         for (n, &i) in pending.iter().enumerate() {
-            let (tool, line) = &calls[i];
-            // An "always" earlier in this batch covers the rest.
-            if self.always.contains(*tool) {
-                decisions[i] = Decision::Always;
+            // A yes earlier in this batch covers repeats.
+            if self.covers(&targets[i]) {
+                allowed[i] = true;
                 continue;
             }
             let count = if pending.len() > 1 { format!("[{}/{}] ", n + 1, pending.len()) } else { String::new() };
-            eprintln!("\n{count}{line}");
-            let answer = ask(if rememberable(tool) { "Allow? [y]es / [a]lways / [N]o: " } else { "Allow? [y/N]: " });
-            if answer == "a" && rememberable(tool) {
-                self.always.insert(tool.to_string());
-                decisions[i] = Decision::Always;
-            } else if answer == "y" {
-                decisions[i] = Decision::Once;
+            eprintln!("\n{count}{}", line(i));
+            if choice("Allow? [y/N]: ") == "y" {
+                allowed[i] = true;
+                self.granted.extend(targets[i].clone());
             }
         }
-        decisions
+        allowed
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Decision::{Always, Deny, Once}, *};
+    use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn batch_approval() {
-        let mut p = Perms::default();
-        let calls = [("read", "a".into()), ("get_url", "b".into()), ("read", "c".into())];
-        let run = |p: &mut Perms, answers: &[&str]| {
-            let mut it = answers.iter();
-            let out = p.approve_with(&calls, |_| it.next().expect("extra prompt").to_string());
-            assert!(it.next().is_none(), "unused answer");
-            out
-        };
-        assert_eq!(run(&mut p, &["y"]), [Once, Once, Once]);
-        assert_eq!(run(&mut p, &[""]), [Deny, Deny, Deny]);
-        assert_eq!(run(&mut p, &["a"]), [Deny, Deny, Deny]); // not offered with get_url
-        assert_eq!(run(&mut p, &["p", "n", "y", "y"]), [Deny, Once, Once]);
-        assert_eq!(run(&mut p, &["p", "a", "a"]), [Always, Deny, Always]); // get_url can't be remembered
-        assert_eq!(run(&mut p, &["y"]), [Always, Once, Always]); // only get_url pending
+    fn run(p: &mut Perms, calls: &[(&str, &Value)], answers: &[&str]) -> Vec<bool> {
+        let mut it = answers.iter();
+        let out = p.approve_with(calls, |_| it.next().expect("extra prompt").to_string());
+        assert!(it.next().is_none(), "unused answer");
+        out
     }
 
     #[test]
-    fn a_group_can_be_always_allowed() {
+    fn get_url_is_asked_every_time() {
+        let (file, url) = (json!({"path": "a"}), json!({"url": "u"}));
+        let again = json!({"path": "./a", "start": 2});
+        let calls = [("read", &file), ("get_url", &url), ("read", &again)];
         let mut p = Perms::default();
-        let calls = [("search", "a".into()), ("list_tree", "b".into())];
-        assert_eq!(p.approve_with(&calls, |_| "a".to_string()), [Always, Always]);
-        assert_eq!(p.approve_with(&calls, |_| panic!("extra prompt")), [Always, Always]);
+        assert_eq!(run(&mut p, &calls, &[""]), [false, false, false]);
+        assert_eq!(run(&mut p, &calls, &["y"]), [true, true, true]);
+        assert_eq!(run(&mut p, &calls, &["n"]), [true, false, true]);
+        assert_eq!(run(&mut p, &calls, &["y"]), [true, true, true]);
+        assert_eq!(run(&mut p, &calls, &[""]), [true, false, true]);
+
+        let mut p = Perms::default();
+        assert_eq!(run(&mut p, &calls, &["p", "n", "y", "y"]), [false, true, true]);
+        let mut p = Perms::default();
+        assert_eq!(run(&mut p, &calls, &["p", "y", "n"]), [true, false, true]);
+    }
+
+    #[test]
+    fn a_yes_covers_only_the_same_target() {
+        let mut p = Perms::default();
+        let first = json!({"pattern": "x"});
+        let same = json!({"pattern": "x", "path": ".", "after": 2});
+        let other = json!({"pattern": "y"});
+        assert_eq!(run(&mut p, &[("search", &first)], &["y"]), [true]);
+        assert_eq!(run(&mut p, &[("search", &same)], &[]), [true]);
+        assert_eq!(run(&mut p, &[("search", &other)], &["n"]), [false]);
+        assert_eq!(run(&mut p, &[("list_tree", &first)], &["n"]), [false]);
     }
 }

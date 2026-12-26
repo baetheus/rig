@@ -1,6 +1,6 @@
 //! The conversation, held in memory: API requests and tool calls.
 
-use crate::{limits::Limits, perms::{self, Decision}, tools, ui};
+use crate::{limits::Limits, perms, tools, ui};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -17,7 +17,7 @@ pub const SYSTEM: &str = "You are a coding assistant. Paths are relative to the 
     Each round of tool calls costs the user a review, so request every call you can \
     in a single response: for example, read all relevant files at once and put all \
     edits in one save. Only wait when a call needs an earlier result. \
-    When requirements are unclear, ask all your questions in one clarify call.";
+    When requirements are unclear, put all your questions in one ask call.";
 
 /// Whether an error, or anything that caused it, is an I/O timeout.
 fn timed_out(error: &(dyn Error + 'static)) -> bool {
@@ -90,7 +90,7 @@ impl Session {
             // At the limit, the user can allow as many rounds again.
             if round > 0 && round % self.limits.rounds == 0 {
                 let prompt = format!("\n{round} tool-calling rounds used. Continue? [y/N]: ");
-                ensure!(ui::ask(&prompt) == "y", "tool call limit reached");
+                ensure!(ui::choice(&prompt) == "y", "tool call limit reached");
             }
             round += 1;
             let msg = self.request(round)?;
@@ -141,7 +141,7 @@ impl Session {
                 Err(ureq::Error::Transport(e)) => failed(&e),
             };
             let retry = transient
-                && ui::ask(&format!("{}\nRetry the request? [y/N]: ", ui::clean(&failure))) == "y";
+                && ui::choice(&format!("{}\nRetry the request? [y/N]: ", ui::clean(&failure))) == "y";
             if !retry {
                 return Err(anyhow!(failure));
             }
@@ -184,22 +184,22 @@ impl Session {
             .collect();
 
         // Gather all of the user's input before anything runs.
-        let requests: Vec<(&str, String)> = parsed
+        let requests: Vec<(&str, &Value)> = parsed
             .iter()
             .flatten()
-            .filter(|(name, _)| !matches!(*name, "clarify" | "save"))
-            .map(|(name, args)| (*name, ui::summary(name, args)))
+            .filter(|(name, _)| !matches!(*name, "ask" | "save"))
+            .map(|(name, args)| (*name, args))
             .collect();
         let mut decisions = self.perms.approve(&requests).into_iter();
         let questions: Vec<String> = parsed
             .iter()
             .flatten()
-            .filter(|(name, _)| *name == "clarify")
+            .filter(|(name, _)| *name == "ask")
             .flat_map(|(_, args)| {
                 tools::questions(args, self.limits.questions).unwrap_or_default()
             })
             .collect();
-        let mut answers = ui::clarify(&questions).into_iter();
+        let mut answers = ui::ask(&questions).into_iter();
 
         let results = calls
             .iter()
@@ -207,7 +207,7 @@ impl Session {
             .map(|(call, parsed)| {
                 let out = parsed
                     .and_then(|(name, args)| {
-                        if name == "clarify" {
+                        if name == "ask" {
                             let pairs: Vec<String> = tools::questions(&args, self.limits.questions)?
                                 .iter()
                                 .zip(answers.by_ref())
@@ -216,12 +216,8 @@ impl Session {
                             return Ok(pairs.join("\n\n"));
                         }
                         // save has no permission prompt: the choice about the patch is it.
-                        let decision = if name == "save" {
-                            Decision::Once
-                        } else {
-                            decisions.next().unwrap_or(Decision::Deny)
-                        };
-                        if decision == Decision::Deny {
+                        let allowed = name == "save" || decisions.next().unwrap_or(false);
+                        if !allowed {
                             return Ok("Permission denied by user.".into());
                         }
                         if name == "save" {

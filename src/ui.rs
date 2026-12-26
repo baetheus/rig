@@ -34,17 +34,17 @@ pub fn read_answer(prompt: &str) -> Option<String> {
 }
 
 /// A lowercased answer to a multiple-choice prompt; empty if unanswered.
-pub fn ask(prompt: &str) -> String {
+pub fn choice(prompt: &str) -> String {
     read_answer(prompt).unwrap_or_default().to_lowercase()
 }
 
 /// Show every question, take answers one at a time, then allow changes before
 /// they are submitted.
-pub fn clarify(questions: &[String]) -> Vec<String> {
-    clarify_with(questions, read_answer)
+pub fn ask(questions: &[String]) -> Vec<String> {
+    ask_with(questions, read_answer)
 }
 
-fn clarify_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) -> Vec<String> {
+fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) -> Vec<String> {
     if questions.is_empty() {
         return Vec::new();
     }
@@ -166,9 +166,9 @@ mod tests {
     fn answers_can_be_changed() {
         let questions = ["a?".to_string(), "b?".to_string()];
         let mut input = ["one", "", "9", "2", "two", ""].into_iter();
-        let out = clarify_with(&questions, |_| input.next().map(str::to_string));
+        let out = ask_with(&questions, |_| input.next().map(str::to_string));
         assert_eq!(out, ["one", "two"]);
-        assert_eq!(clarify_with(&questions, |_| None), ["(no answer)", "(no answer)"]);
+        assert_eq!(ask_with(&questions, |_| None), ["(no answer)", "(no answer)"]);
     }
 
     #[test]

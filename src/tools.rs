@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "clarify"];
+pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "ask"];
 
 pub fn schema() -> Value {
     let s = json!({"type": "string"});
@@ -58,7 +58,7 @@ pub fn schema() -> Value {
             &["subject", "edits"]
         ),
         f(
-            "clarify",
+            "ask",
             "Ask the user questions and get their answers. Put every open question in one call",
             json!({"questions": {"type": "array", "items": s}}),
             &["questions"]

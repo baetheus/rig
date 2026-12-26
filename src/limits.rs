@@ -43,7 +43,7 @@ limits! {
     url_timeout_secs = 30, "get_url timeout";
     connect_timeout_secs = 30, "API connection timeout";
     response_timeout_secs = 600, "API timeout without data";
-    questions = 20, "Questions per clarify call";
+    questions = 20, "Questions per ask call";
     error_chars = 500, "Characters shown of an unrecognized API error";
 }
 
