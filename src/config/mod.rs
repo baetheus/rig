@@ -159,7 +159,7 @@ const NOTES: &str = "
     p to pick one by one, or N to deny all. Calls already allowed are listed.
     A run starts with the base URL, model, mode, config file, added hidden
     files, system prompt and prompt. Each response starts with its UTC time,
-    round number, elapsed time and token counts, followed by the chat text.
+    step number, elapsed time and token counts, followed by the chat text.
     When shown a patch, you choose: y (apply), s (save patchfile without
     applying) or N (reject, with an optional message). After a patch is applied,
     the program exits. rig writes no other files.

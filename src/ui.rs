@@ -205,28 +205,80 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
         .collect()
 }
 
-/// Print the line that starts each response from the model.
-pub fn metadata(usage: &Value, round: usize, elapsed: Duration) {
-    eprintln!("\n\n{}", header(Utc::now(), usage, round, elapsed));
+/// Running token counts for a session.
+#[derive(Default, Clone, Copy)]
+pub struct TokenTotals {
+    input: u64,
+    cached: u64,
+    output: u64,
 }
 
-/// Token counts include how many the provider served from its cache.
-fn header(now: DateTime<Utc>, usage: &Value, round: usize, elapsed: Duration) -> String {
-    let tokens = match usage["prompt_tokens"].as_u64() {
-        Some(input) => {
-            let cached = usage["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .or(usage["prompt_cache_hit_tokens"].as_u64())
-                .unwrap_or(0);
-            let output = usage["completion_tokens"].as_u64().unwrap_or(0);
-            format!("{input} in ({cached} cached), {output} out")
-        }
-        None => "not reported".into(),
+impl TokenTotals {
+    fn add(&mut self, step: TokenTotals) {
+        self.input += step.input;
+        self.cached += step.cached;
+        self.output += step.output;
+    }
+
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let input = usage["prompt_tokens"].as_u64()?;
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or(usage["prompt_cache_hit_tokens"].as_u64())
+            .unwrap_or(0);
+        let output = usage["completion_tokens"].as_u64().unwrap_or(0);
+        Some(Self {
+            input,
+            cached,
+            output,
+        })
+    }
+}
+
+/// Print the line that starts each response from the model, updating `totals`.
+pub fn metadata(usage: &Value, round: usize, elapsed: Duration, totals: &mut TokenTotals) {
+    eprintln!("\n\n{}", header(Utc::now(), usage, round, elapsed, totals));
+}
+
+fn format_duration(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3600 {
+        format!("{}m{}s", total / 60, total % 60)
+    } else {
+        format!("{}h{}m{}s", total / 3600, (total % 3600) / 60, total % 60)
+    }
+}
+
+/// Format the response header and add any reported usage to `totals`.
+/// Cached token counts are only shown when non-zero.
+fn header(
+    now: DateTime<Utc>,
+    usage: &Value,
+    round: usize,
+    elapsed: Duration,
+    totals: &mut TokenTotals,
+) -> String {
+    let step = TokenTotals::from_usage(usage);
+    if let Some(step) = step {
+        totals.add(step);
+    }
+    let count = |value: Option<u64>, total: u64| match value {
+        Some(n) => format!("{n}/{total}"),
+        None => format!("-/{total}"),
+    };
+    let input = count(step.map(|s| s.input), totals.input);
+    let output = count(step.map(|s| s.output), totals.output);
+    let cached = if totals.cached > 0 {
+        format!(" ({} cached)", count(step.map(|s| s.cached), totals.cached))
+    } else {
+        String::new()
     };
     format!(
-        "[{} UTC | round {round} | {:.1}s | tokens: {tokens}]",
+        "[{} UTC | Step {round} in {} | {input} in{cached} {output} out]",
         now.format("%Y-%m-%d %H:%M:%S"),
-        elapsed.as_secs_f64(),
+        format_duration(elapsed),
     )
 }
 
@@ -281,12 +333,48 @@ mod tests {
     #[test]
     fn response_header() {
         let now = DateTime::from_timestamp(19_782 * 86_400 + 3_661, 0).unwrap();
+        let mut totals = TokenTotals::default();
+        assert_eq!(
+            header(now, &Value::Null, 1, Duration::ZERO, &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 1 in 0s | -/0 in -/0 out]"
+        );
+
         let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
         assert_eq!(
-            header(now, &usage, 3, Duration::from_millis(1500)),
-            "[2024-02-29 01:01:01 UTC | round 3 | 1.5s | tokens: 10 in (0 cached), 2 out]"
+            header(now, &usage, 2, Duration::from_millis(1500), &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 2 in 1s | 10/10 in 2/2 out]"
         );
-        assert!(header(now, &Value::Null, 1, Duration::ZERO).ends_with("tokens: not reported]"));
+
+        let usage = serde_json::json!({
+            "prompt_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 5},
+            "completion_tokens": 8
+        });
+        assert_eq!(
+            header(now, &usage, 3, Duration::from_secs(502), &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 3 in 8m22s | 20/30 in (5/5 cached) 8/10 out]"
+        );
+
+        let usage = serde_json::json!({"prompt_tokens": 15, "completion_tokens": 4});
+        assert_eq!(
+            header(now, &usage, 4, Duration::from_secs(3723), &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 4 in 1h2m3s | 15/45 in (0/5 cached) 4/14 out]"
+        );
+
+        let usage = serde_json::json!({
+            "prompt_tokens": 5,
+            "prompt_cache_hit_tokens": 3,
+            "completion_tokens": 1
+        });
+        assert_eq!(
+            header(now, &usage, 5, Duration::from_secs(482), &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 5 in 8m2s | 5/50 in (3/8 cached) 1/15 out]"
+        );
+
+        assert_eq!(
+            header(now, &Value::Null, 6, Duration::from_secs(45), &mut totals),
+            "[2024-02-29 01:01:01 UTC | Step 6 in 45s | -/50 in (-/8 cached) -/15 out]"
+        );
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub struct Api {
     verbose: bool,
     max_bytes: usize,
     error_chars: usize,
+    tokens: ui::TokenTotals,
 }
 
 impl Api {
@@ -67,11 +68,12 @@ impl Api {
             verbose: config.mode.verbose,
             max_bytes: limits.response_bytes,
             error_chars: limits.error_chars,
+            tokens: ui::TokenTotals::default(),
         }
     }
 
     /// Request the next message, offering to retry failures that may pass.
-    pub fn request(&self, history: &[Value], round: usize) -> Result<Value> {
+    pub fn request(&mut self, history: &[Value], round: usize) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let mut body = json!({"model": self.model, "messages": history,
                 "tools": tools::schema(self.unattended)});
@@ -100,7 +102,7 @@ impl Api {
             }
         };
         let res: Value = serde_json::from_slice(&bytes).context("no valid JSON from the server")?;
-        ui::metadata(&res["usage"], round, started.elapsed());
+        ui::metadata(&res["usage"], round, started.elapsed(), &mut self.tokens);
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
             let shown: String = res.to_string().chars().take(self.error_chars).collect();

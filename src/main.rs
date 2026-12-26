@@ -32,7 +32,7 @@ fn main() -> Result<()> {
         }
     };
     let root = env::current_dir()?.canonicalize()?;
-    let api = api::Api::new(&config, &root);
+    let mut api = api::Api::new(&config, &root);
     let mut session = Session::new(config, root);
 
     if piped {
