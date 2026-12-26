@@ -148,7 +148,7 @@ When a tool asks, answer:
 - `a` to always allow that tool until rig exits (where supported)
 - `N` (the default) to deny it
 
-When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. If every waiting call is a `read`, `search` or `list_tree`, you can also answer `a` to always allow those tools. Each always-allowed call is noted in the terminal as it runs. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
+When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. If every waiting call is a `read`, `search` or `list_tree`, you can also answer `a` to always allow those tools. Calls that are already allowed are listed before any that need permission. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
 
 "Always" grants are held in memory and are never written to disk.
 

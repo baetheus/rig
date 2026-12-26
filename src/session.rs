@@ -238,9 +238,6 @@ impl Session {
                             }
                             return Ok(out);
                         }
-                        if decision == Decision::Always {
-                            eprintln!("  always allowed: {}", ui::summary(name, &args));
-                        }
                         tools::run(&self.root, name, &args, &self.limits)
                     })
                     .unwrap_or_else(|e| {

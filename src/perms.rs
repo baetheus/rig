@@ -9,7 +9,7 @@ pub struct Perms { always: BTreeSet<String> }
 pub enum Decision {
     Deny,
     Once,
-    /// Covered by an "always" grant, so the call is noted when it runs.
+    /// Covered by an "always" grant.
     Always,
 }
 
@@ -29,6 +29,19 @@ impl Perms {
             .iter()
             .map(|(t, _)| if self.always.contains(*t) { Decision::Always } else { Decision::Deny })
             .collect();
+        let permitted: Vec<&str> = calls
+            .iter()
+            .zip(&decisions)
+            .filter(|(_, &d)| d == Decision::Always)
+            .map(|((_, line), _)| line.as_str())
+            .collect();
+        if !permitted.is_empty() {
+            let s = if permitted.len() == 1 { "" } else { "s" };
+            eprintln!("\n{} tool call{s} already permitted:", permitted.len());
+            for line in &permitted {
+                eprintln!("  {line}");
+            }
+        }
         let pending: Vec<usize> = (0..calls.len()).filter(|&i| decisions[i] == Decision::Deny).collect();
         if pending.is_empty() { return decisions; }
 
