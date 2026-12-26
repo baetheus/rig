@@ -15,6 +15,7 @@ A minimal AI coding harness for Chat Completions APIs. Run it in a project direc
 cargo install --path .
 cd your/project
 cat > .rig.toml <<'EOF'
+[gateway]
 base_url = "..."
 api_key = "..."   # if your provider needs one
 model = "..."
@@ -43,7 +44,7 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 | `-m`, `--model <NAME>` | Model to use |
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
-| `--limit <KEY=VALUE>` | Change a [limit](#limits); repeat or separate with commas |
+| `--rounds <N>`, `--read-lines <N>`, … | Change a [limit](#limits) |
 | `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
@@ -101,18 +102,15 @@ Options are set with flags or in `./.rig.toml`, read from the directory you laun
 
 | Key | Description |
 | --- | --- |
-| `model` | Required unless `--model` is given |
-| `base_url` | Required unless `--base-url` is given |
-| `api_key` | Optional; set it if your provider needs one |
-| `system_prompt` | Optional; replaces the built-in system prompt |
+| `system_prompt` | Optional; replaces the built-in system prompt. Goes before the tables |
+| `[gateway]` `model` | Required unless `--model` is given |
+| `[gateway]` `base_url` | Required unless `--base-url` is given |
+| `[gateway]` `api_key` | Optional; set it if your provider needs one |
 | `[limits]` | Table of [limits](#limits) |
 
 Empty strings count as unset. Here is every option with its default:
 
 ```toml
-model = ""     # required
-base_url = ""  # required
-api_key = ""
 system_prompt = """\
 You are a coding assistant. Paths are relative to the project root. \
 To change files, call save with a subject and the edits. If the user accepts and applies it, \
@@ -121,6 +119,11 @@ Each round of tool calls costs the user a review, so request every call you can 
 in a single response: for example, read all relevant files at once and put all \
 edits in one save. Only wait when a call needs an earlier result. \
 When requirements are unclear, put all your questions in one ask call."""
+
+[gateway]
+model = ""     # required
+base_url = ""  # required
+api_key = ""
 
 [limits]
 rounds = 40                  # tool-calling rounds before asking to continue
@@ -138,7 +141,7 @@ questions = 20               # questions per ask call
 error_chars = 500            # characters shown of an unrecognized API error
 ```
 
-To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file.
+To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file's `[gateway]` table.
 
 Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 
@@ -196,14 +199,13 @@ Add `.patches/` to your project's `.gitignore`.
 
 ## Limits
 
-The [example config](#configuration) lists every limit and its default. Values are whole numbers from 1 to 4294967295. Set them with flags:
+The [example config](#configuration) lists every limit and its default. Values are whole numbers from 1 to 4294967295. Each limit has a flag named after its key, with `-` in place of `_`:
 
 ```sh
-rig --limit rounds=80,read_lines=1000
-rig --limit rounds=80 --limit read_lines=1000
+rig --rounds 80 --read-lines 1000
 ```
 
-Or in the `[limits]` table of `.rig.toml`, after the other keys. Flags win for each key.
+Or set them in the `[limits]` table of `.rig.toml`. Flags win for each key, and `rig --help` lists every flag.
 Responses are not streamed.
 
 ## Token caching

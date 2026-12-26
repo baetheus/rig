@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4.38", default-features = false, features = ["now"] }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "string"] }
 diffy = "0.5.2"
 grep-regex = "0.1"
 grep-searcher = "0.1"

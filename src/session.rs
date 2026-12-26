@@ -1,6 +1,9 @@
 //! The conversation, held in memory: API requests and tool calls.
 
-use crate::{limits::Limits, perms, tools, ui};
+use crate::{
+    config::{Config, Limits},
+    perms, tools, ui,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -10,17 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The system prompt, unless the config file sets another.
-pub const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
-    To change files, call save with a subject and the edits. If the user accepts and applies it, \
-    the program exits. \
-    Each round of tool calls costs the user a review, so request every call you can \
-    in a single response: for example, read all relevant files at once and put all \
-    edits in one save. Only wait when a call needs an earlier result. \
-    When requirements are unclear, put all your questions in one ask call.";
-
 /// Added to the system prompt in unattended mode.
-pub const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
+const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
     so make reasonable assumptions, and get_url is denied. The first successful save \
     prints the patch and ends the session, so include every change in it.";
 
@@ -48,18 +42,20 @@ pub struct Session {
     /// Prompts sent so far, including ones that failed.
     prompts: usize,
     /// Never ask the user anything.
-    pub unattended: bool,
+    unattended: bool,
 }
 
 impl Session {
-    pub fn new(
-        base: String,
-        key: String,
-        model: String,
-        system: String,
-        root: PathBuf,
-        limits: Limits,
-    ) -> Self {
+    pub fn new(config: Config, root: PathBuf) -> Self {
+        let Config {
+            gateway,
+            system_prompt: mut system,
+            limits,
+            mode,
+        } = config;
+        if mode.unattended {
+            system = format!("{system}\n\n{UNATTENDED}");
+        }
         Self {
             perms: perms::Perms::default(),
             // Responses aren't streamed, so allow a long silence before giving up.
@@ -68,13 +64,13 @@ impl Session {
                 .timeout_read(Duration::from_secs(limits.response_timeout_secs as u64))
                 .build(),
             history: vec![json!({"role": "system", "content": system})],
-            base,
-            key,
-            model,
+            base: gateway.base_url.unwrap_or_default(),
+            key: gateway.api_key.unwrap_or_default(),
+            model: gateway.model.unwrap_or_default(),
             root,
             limits,
             prompts: 0,
-            unattended: false,
+            unattended: mode.unattended,
         }
     }
 
