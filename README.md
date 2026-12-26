@@ -1,6 +1,6 @@
 # harness
 
-A minimal AI coding harness for OpenAI-compatible APIs. Run it in a project directory, ask questions about the code, and review each change before it is applied.
+A minimal AI coding harness for Chat Completions APIs. Run it in a project directory, ask questions about the code, and review each change before it is applied.
 
 - **You approve what it does.** Tool calls need permission, and every patch is shown in full before it is applied.
 - **Confined to your project.** File tools can't leave the launch directory, including through symlinks.
@@ -13,8 +13,9 @@ A minimal AI coding harness for OpenAI-compatible APIs. Run it in a project dire
 ```sh
 cargo install --path .
 cd your/project
-export OPENAI_API_KEY=...
-export OPENAI_MODEL=...
+export LLM_BASE_URL=...
+export LLM_API_KEY=...   # if your provider needs one
+export LLM_MODEL=...
 harness
 ```
 
@@ -36,8 +37,8 @@ harness help                        Show help
 
 | Option | Description |
 | --- | --- |
-| `-m`, `--model <NAME>` | Model to use (overrides `OPENAI_MODEL`) |
-| `-u`, `--base-url <URL>` | API base URL (overrides `OPENAI_BASE_URL`) |
+| `-m`, `--model <NAME>` | Model to use (overrides `LLM_MODEL`) |
+| `-u`, `--base-url <URL>` | API base URL (overrides `LLM_BASE_URL`) |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
@@ -64,7 +65,7 @@ Permission prompts go to stderr, so redirected stdout stays free of them. When s
 
 ### Local and alternative providers
 
-The API key is optional when you set a base URL. For example, with a local Ollama server:
+The API key is optional. For example, with a local Ollama server:
 
 ```sh
 harness -u http://localhost:11434/v1 -m <model>
@@ -74,19 +75,19 @@ harness -u http://localhost:11434/v1 -m <model>
 
 | Variable | Description |
 | --- | --- |
-| `OPENAI_MODEL` | Required unless `--model` is given |
-| `OPENAI_API_KEY` | Required for the default API, otherwise optional |
-| `OPENAI_BASE_URL` | Default: `https://api.openai.com/v1` |
+| `LLM_MODEL` | Required unless `--model` is given |
+| `LLM_BASE_URL` | Required unless `--base-url` is given |
+| `LLM_API_KEY` | Optional; set it if your provider needs one |
 | `HOME` | Required. Saved permissions live beneath it |
 | `NO_COLOR` | Disables colors and markdown rendering |
 
 ### `.env` files
 
-`OPENAI_*` variables are also read from `./.env`. Flags take priority, then the shell, then `.env`.
+`LLM_*` variables are also read from `./.env`. Flags take priority, then the shell, then `.env`.
 
 ```sh
-OPENAI_API_KEY="..."
-export OPENAI_MODEL=...   # `export` and comments are allowed
+LLM_API_KEY="..."
+export LLM_MODEL=...   # `export` and comments are allowed
 ```
 
 `${VAR}` references are not expanded. To protect your key from untrusted projects, a base URL from `.env` is refused when the key comes from your shell. Pass `--base-url`, or set the key and URL in the same place.

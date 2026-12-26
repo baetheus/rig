@@ -35,7 +35,7 @@ pub fn api_error(code: u16, body: &str) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| body.trim().chars().take(500).collect());
     let hint = match code {
-        401 | 403 => "\nhint: check OPENAI_API_KEY",
+        401 | 403 => "\nhint: check LLM_API_KEY",
         404 => "\nhint: check the base URL and model name",
         429 => "\nhint: rate limited or out of credit; try again later",
         500.. => "\nhint: the provider failed; try again",

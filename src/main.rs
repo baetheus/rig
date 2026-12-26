@@ -27,7 +27,7 @@ pub fn ask(prompt: &str) -> String {
 }
 
 const HELP: &str = "\
-harness - a minimal AI coding harness for OpenAI-compatible APIs
+harness - a minimal AI coding harness for Chat Completions APIs
 
 USAGE:
     harness [OPTIONS]                   Start an interactive session
@@ -40,19 +40,19 @@ COMMANDS:
     help                   Show this help
 
 OPTIONS:
-    -m, --model <NAME>     Model to use (overrides OPENAI_MODEL)
-    -u, --base-url <URL>   API base URL (overrides OPENAI_BASE_URL)
+    -m, --model <NAME>     Model to use (overrides LLM_MODEL)
+    -u, --base-url <URL>   API base URL (overrides LLM_BASE_URL)
     -h, --help             Show this help
     -V, --version          Show the version
 
 ENVIRONMENT:
-    OPENAI_MODEL           Required unless --model is given
-    OPENAI_API_KEY         Required for the default API; optional otherwise
-    OPENAI_BASE_URL        Default: https://api.openai.com/v1
+    LLM_MODEL              Required unless --model is given
+    LLM_BASE_URL           Required unless --base-url is given
+    LLM_API_KEY            Optional; set it if your provider needs one
     HOME                   Required; permissions are saved beneath it
     NO_COLOR               Disable colors and markdown rendering
 
-    OPENAI_* variables are also read from ./.env if it exists. Flags win,
+    LLM_* variables are also read from ./.env if it exists. Flags win,
     then the shell, then .env. A base URL from .env is refused when the API
     key comes from the shell. Tools cannot access .env files.
 
@@ -80,7 +80,7 @@ EXAMPLES:
     harness chat \"What is the temperature in Spain?\"
     echo \"What is the temperature in Spain?\" | harness chat
     cat src/main.rs | harness chat explain this file
-    OPENAI_API_KEY=sk-... OPENAI_MODEL=<name> harness
+    LLM_BASE_URL=<url> LLM_API_KEY=<key> LLM_MODEL=<name> harness
     harness -u http://localhost:11434/v1 -m <name>
 ";
 
@@ -140,24 +140,24 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
     }
 
     // An untrusted project must not be able to send your shell's key elsewhere.
-    if base.is_none() && shell("OPENAI_BASE_URL").is_none()
-        && file("OPENAI_BASE_URL").is_some() && shell("OPENAI_API_KEY").is_some()
+    if base.is_none() && shell("LLM_BASE_URL").is_none()
+        && file("LLM_BASE_URL").is_some() && shell("LLM_API_KEY").is_some()
     {
-        return Err(anyhow!(".env sets OPENAI_BASE_URL but OPENAI_API_KEY is from your shell; \
+        return Err(anyhow!(".env sets LLM_BASE_URL but LLM_API_KEY is from your shell; \
             pass --base-url, or set both in the same place"));
     }
-    let base = base.or_else(|| var("OPENAI_BASE_URL"));
-    let model = model.or_else(|| var("OPENAI_MODEL"));
-    let key = var("OPENAI_API_KEY");
+    let base = base.or_else(|| var("LLM_BASE_URL"));
+    let model = model.or_else(|| var("LLM_MODEL"));
+    let key = var("LLM_API_KEY");
     let mut missing = Vec::new();
-    if model.is_none() { missing.push("OPENAI_MODEL (or --model)"); }
-    if key.is_none() && base.is_none() { missing.push("OPENAI_API_KEY"); }
+    if model.is_none() { missing.push("LLM_MODEL (or --model)"); }
+    if base.is_none() { missing.push("LLM_BASE_URL (or --base-url)"); }
     if shell("HOME").is_none() { missing.push("HOME"); }
     if !missing.is_empty() {
         return Err(anyhow!("missing required environment: {}", missing.join(", ")));
     }
     Ok(Some(Config {
-        base: base.unwrap_or_else(|| "https://api.openai.com/v1".into()),
+        base: base.unwrap_or_default(),
         key: key.unwrap_or_default(),
         model: model.unwrap_or_default(),
         chat,
