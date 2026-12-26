@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = ".rig.toml";
 
 /// What the tools can't see, unless the config file sets another list.
-pub const HIDDEN_FILES: [&str; 3] = [FILE, ".env", ".env.*"];
+pub const HIDDEN_FILES: [&str; 5] = [FILE, ".env", ".env.*", "*.lock", "*.pem"];
 
 /// The system prompt, unless the config file sets another.
 const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
@@ -178,7 +178,7 @@ const NOTES: &str = "
     --api-key, which is also visible in shell history and process listings.
     Tools act as if files matching hidden_files don't exist, and can't change
     them. It takes .gitignore patterns, ignoring case. Setting it replaces the
-    default: [\".rig.toml\", \".env\", \".env.*\"]
+    default: [\".rig.toml\", \".env\", \".env.*\", \"*.lock\", \"*.pem\"]
     .rig.toml and the --config file are always hidden.
 
 TOOLS (all file access is confined to the current directory):

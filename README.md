@@ -92,7 +92,7 @@ Empty strings count as unset. Here is every option with its default:
 
 ```toml
 # system_prompt = "..."
-hidden_files = [".rig.toml", ".env", ".env.*"]
+hidden_files = [".rig.toml", ".env", ".env.*", "*.lock", "*.pem"]
 
 [gateway]
 model = ""     # required
@@ -145,7 +145,7 @@ Setting `hidden_files` **replaces** the default list, so keep the default
 entries unless you mean to expose them. For example:
 
 ```toml
-hidden_files = [".rig.toml", ".env", ".env.*", "*.pem", "secrets/"]
+hidden_files = [".rig.toml", ".env", ".env.*", "*.lock", "*.pem", "secrets/"]
 ```
 
 ## Tools
@@ -188,8 +188,8 @@ Add `.patches/` to your project's `.gitignore`.
 
 - File contents and tool results you allow are sent to your API provider.
 - File tools can't see [hidden files](#hidden-files), by default `.rig.toml`,
-  `.env` and `.env.*`. **Other secret files are not protected** unless you add
-  them, so take care before allowing `read` or `search`. Repeats of an allowed
+  `.env`, `.env.*`, `*.lock` and `*.pem`. **Other secret files are not
+  protected** unless you add them, so take care before allowing `read` or `search`. Repeats of an allowed
   call run without asking, and see the contents as they are then.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a
   service on your local network. Redirects are reported, not followed.
