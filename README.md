@@ -2,7 +2,8 @@
 
 A minimal AI coding harness for Chat Completions APIs. Run it in a project directory, ask questions about the code, and review each change before it is applied.
 
-- **You approve what it does.** Tool calls need permission, and every patch is shown in full before it is applied.
+- **You approve what it does.** Tool calls need permission, and every patch is shown in full before anything is written.
+- **Writes only patches.** The only files written are patchfiles and the changes in a patch you apply.
 - **Confined to your project.** File tools can't leave the launch directory, including through symlinks.
 - **Works with any compatible provider.** It needs a Chat Completions endpoint with tool calling.
 - **Scriptable.** Pipe input in, redirect answers out.
@@ -30,7 +31,7 @@ You don't need the `git` command, and your project doesn't need to be a Git repo
 ## Usage
 
 ```text
-rig [OPTIONS]                   Start an interactive session
+rig [OPTIONS]                   Start an interactive prompt
 rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
 rig help                        Show help
 ```
@@ -42,9 +43,11 @@ rig help                        Show help
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
-### Interactive sessions
+### Interactive use
 
-Enter one prompt per line. The conversation is kept until you exit and is not saved. Applying a patch exits the program. If a request fails, that turn is dropped from the history and you can try again.
+Enter one prompt per line. Applying a patch exits the program.
+
+If the connection to the model times out, rig offers to retry the last request. If you decline, or the request fails in any other way, the turn is dropped from the history. The conversation is held in memory and is gone when rig exits.
 
 | Command | Description |
 | --- | --- |
@@ -59,7 +62,7 @@ cat build.log | rig chat "why did this fail?"
 rig chat "Summarize this project" > summary.md
 ```
 
-With both arguments and piped input, the input is appended to the prompt. With neither, `chat` starts an interactive session.
+With both arguments and piped input, the input is appended to the prompt. With neither, `chat` starts an interactive prompt.
 
 Permission prompts go to stderr, so redirected stdout stays free of them. When stdin is a pipe, your answers are read from the terminal, never from the piped text. Without a terminal, anything not already allowed is denied.
 
@@ -78,7 +81,6 @@ rig -u http://localhost:11434/v1 -m <model>
 | `LLM_MODEL` | Required unless `--model` is given |
 | `LLM_BASE_URL` | Required unless `--base-url` is given |
 | `LLM_API_KEY` | Optional; set it if your provider needs one |
-| `HOME` | Required. Saved permissions live beneath it |
 | `NO_COLOR` | Disables colors and markdown rendering |
 
 ### `.env` files
@@ -98,9 +100,12 @@ export LLM_MODEL=...   # `export` and comments are allowed
 | --- | --- | :---: |
 | `search` | Regex search, with optional context lines | yes |
 | `read` | Read a file or a range of lines | yes |
-| `save` | Save edits as a patchfile, then offer to apply it | yes |
+| `save` | Propose edits as a patch to apply and/or save | you choose for each patch |
 | `list_tree` | List files | no |
 | `get_url` | Fetch an `http(s)` URL | no |
+| `clarify` | Ask you a list of questions | needs no permission |
+
+For `clarify`, rig lists every question, takes your answers one at a time, and lets you change any before submitting. They are sent along with the results of the other approved and denied calls.
 
 `search` and `list_tree` respect `.gitignore` and skip hidden files.
 
@@ -109,18 +114,24 @@ export LLM_MODEL=...   # `export` and comments are allowed
 When a tool asks, answer:
 
 - `y` to allow it once
-- `a` to always allow that tool in this project (where supported)
+- `a` to always allow that tool until rig exits (where supported)
 - `N` (the default) to deny it
 
-When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. Applying a patch is **always** confirmed separately.
+When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
 
-"Always" grants are stored in `~/.config/rig/perms.json`, outside the project, so a repository can't pre-approve itself. To revoke a grant, edit or delete that file.
+"Always" grants are held in memory and are never written to disk.
 
 ## How edits work
 
 1. The model calls `save` with a subject and text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
-2. rig checks that the patch applies and saves it to `.patches/<date>-<hash>.patchfile` (UTC date). Your source files are not yet touched. The patchfile starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
-3. You see the patchfile and answer `y` or `N`. On `y` the patch is applied and rig exits. On `N`, or if anything fails, the model is told and the session continues.
+2. rig checks that the patch applies, then shows you the model's chat text, the description and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
+3. You choose what to do:
+   - `a` applies it, and rig exits.
+   - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching your files.
+   - `b` saves and applies it, and rig exits.
+   - `r` (the default) rejects it, with an optional message to the model.
+
+   Without a terminal, nothing is written. If anything fails, the model is told and the conversation continues.
 
 Patches are built with [`diffy`](https://crates.io/crates/diffy) and applied in memory. Files are written only after every change in the patch has applied, and existing files keep their permissions. A patch is rejected if it no longer matches the files exactly, including line numbers, or isn't in the format `save` writes. Deleting and renaming files are not supported.
 
@@ -131,6 +142,7 @@ Add `.patches/` to your project's `.gitignore`.
 - File contents and tool results you allow are sent to your API provider.
 - File tools refuse `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always".
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a service on your local network. Redirects are reported, not followed.
+- `save` refuses to write inside `.git`.
 - This is not an OS-level sandbox.
 
 ## Limits
@@ -143,8 +155,14 @@ Add `.patches/` to your project's `.gitignore`.
 | File size for `read` | under 5 MB |
 | Entries per `list_tree` | 1,000 |
 | `get_url` timeout | 30 seconds |
+| API timeout | 30 seconds to connect, 10 minutes without data |
+| Questions per `clarify` call | 20 |
 
 Responses are not streamed.
+
+## Token caching
+
+Most providers cache a repeated prompt prefix automatically. rig appends to the history and only removes a failed turn, so the prefix stays the same. For `api.openai.com` it also sends a per-project `prompt_cache_key`. Token and cache counts are shown after each response, if the provider reports them.
 
 ## Development
 
@@ -159,7 +177,8 @@ With Nix flakes, `nix develop` provides the toolchain plus `build` and `run` sho
 
 | File | Contents |
 | --- | --- |
-| `src/main.rs` | Arguments, configuration and the conversation loop |
+| `src/main.rs` | Arguments, configuration and the input loop |
+| `src/session.rs` | API requests and tool calls |
 | `src/tools.rs` | Tool definitions, path confinement and patching |
-| `src/perms.rs` | Permission prompts and saved grants |
-| `src/ui.rs` | Terminal output and error messages |
+| `src/perms.rs` | Permission prompts |
+| `src/ui.rs` | Terminal input and output |

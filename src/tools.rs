@@ -1,4 +1,4 @@
-use crate::{ask, clean};
+use crate::ui::{bold, clean, read_answer};
 use anyhow::{bail, ensure, Context, Result};
 use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
 use diffy::{DiffOptions, PatchFormatter};
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const NAMES: [&str; 5] = ["search", "list_tree", "read", "get_url", "save"];
+pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "clarify"];
 const MAX_LINES: usize = 400;
 const MAX_BYTES: usize = 40_000;
 
@@ -49,7 +49,7 @@ pub fn schema() -> Value {
         f(
             "save",
             "Save changes as a patchfile in .patches/ and ask the user to apply it. \
-             If the user says yes, the patch is applied and the program exits, so include \
+             If the user applies it, the program exits, so include \
              every change in one call and say anything the user needs to know before it. \
              Each old must match exactly once; empty old creates a new file",
             json!({"subject": {"type": "string", "description": "Describes the changes being made"},
@@ -57,7 +57,21 @@ pub fn schema() -> Value {
             "properties": {"path": s, "old": s, "new": s}, "required": ["path", "old", "new"]}}}),
             &["subject", "edits"]
         ),
+        f(
+            "clarify",
+            "Ask the user questions and get their answers. Put every open question in one call",
+            json!({"questions": {"type": "array", "items": s}}),
+            &["questions"]
+        ),
     ])
+}
+
+pub fn questions(a: &Value) -> Result<Vec<String>> {
+    let list = a["questions"].as_array().context("missing 'questions'")?;
+    ensure!((1..=20).contains(&list.len()), "ask 1 to 20 questions");
+    list.iter()
+        .map(|q| q.as_str().map(String::from).context("questions must be strings"))
+        .collect()
 }
 
 /// Resolve a path, refusing anything (including symlinks) that leaves root.
@@ -92,8 +106,15 @@ fn resolve(root: &Path, p: &str) -> Result<PathBuf> {
 /// The normalized, project-relative name of a file that may be patched.
 fn patch_key(root: &Path, path: &str) -> Result<String> {
     let full = resolve(root, path)?;
-    let key = full
-        .strip_prefix(root)?
+    let relative = full.strip_prefix(root)?;
+    // Hooks and config in .git can run commands.
+    ensure!(
+        !relative
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
+        "writing inside .git is not allowed"
+    );
+    let key = relative
         .to_str()
         .context("non-UTF-8 path")?;
     ensure!(
@@ -157,7 +178,8 @@ impl Sink for Hits<'_> {
     }
 }
 
-pub fn run(root: &Path, model: &str, name: &str, a: &Value) -> Result<String> {
+/// Run a read-only tool.
+pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
     let dir = || resolve(root, a["path"].as_str().unwrap_or("."));
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
     match name {
@@ -261,18 +283,6 @@ pub fn run(root: &Path, model: &str, name: &str, a: &Value) -> Result<String> {
                 .read_to_end(&mut buf)?;
             Ok(cap(String::from_utf8_lossy(&buf).into_owned()))
         }
-        "save" => {
-            let confirm = |patch: &str| {
-                eprintln!("\n{}", clean(patch));
-                ask("Apply this patch? [y/N]: ") == "y"
-            };
-            if !save(root, model, a, confirm)? {
-                return Ok("User declined the patch.".into());
-            }
-            eprintln!("Patch applied.");
-            io::stdout().flush().ok();
-            std::process::exit(0)
-        }
         _ => bail!("unknown tool"),
     }
 }
@@ -361,7 +371,7 @@ fn date(days: u64) -> String {
 }
 
 /// 64-bit FNV-1a. It names files and is not a security measure.
-fn content_hash(text: &str) -> u64 {
+pub fn content_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -393,21 +403,72 @@ fn store(root: &Path, patch: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Build, check, store and offer a patch. Returns whether it was applied.
-fn save(root: &Path, model: &str, a: &Value, confirm: impl FnOnce(&str) -> bool) -> Result<bool> {
+/// What the user wants done with a proposed patch.
+pub enum Choice {
+    Apply,
+    Save,
+    Both,
+    Reject(String),
+}
+
+pub fn choose(patch: &str) -> Choice {
+    let subject = patch.lines().next().and_then(|l| l.strip_prefix("Subject: ")).unwrap_or_default();
+    eprintln!("\n{} {}", bold("Description:"), clean(subject));
+    eprintln!("\n{}", clean(patch));
+    // With no one to ask, write nothing.
+    let Some(answer) = read_answer("[a]pply, [s]ave patchfile, [b]oth, or [R]eject: ") else {
+        return Choice::Reject("no one was available to confirm it".into());
+    };
+    match answer.to_lowercase().as_str() {
+        "a" => Choice::Apply,
+        "s" => Choice::Save,
+        "b" | "y" => Choice::Both,
+        _ => Choice::Reject(read_answer("Message to the assistant (optional): ").unwrap_or_default()),
+    }
+}
+
+/// Build and check a patch, then do what the user chooses. Returns the result
+/// for the model, and whether the patch was applied.
+pub fn save(
+    root: &Path,
+    model: &str,
+    a: &Value,
+    choose: impl FnOnce(&str) -> Choice,
+) -> Result<(String, bool)> {
     let subject = clean_subject(str_arg(a, "subject")?);
     ensure!(!subject.is_empty(), "'subject' is empty");
     let diff = diff_edits(root, a)?;
-    apply(root, &diff, true)?;
+    plan(root, &diff)?;
     let model = model.replace(char::is_control, "");
     let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{diff}");
-    let name = store(root, &patch)?;
-    if !confirm(&patch) {
-        return Ok(false);
+    let (keep, run) = match choose(&patch) {
+        Choice::Apply => (false, true),
+        Choice::Save => (true, false),
+        Choice::Both => (true, true),
+        Choice::Reject(why) if why.is_empty() => {
+            return Ok(("User rejected the patch.".into(), false))
+        }
+        Choice::Reject(why) => return Ok((format!("User rejected the patch: {why}"), false)),
+    };
+    let name = if keep {
+        Some(store(root, &patch)?)
+    } else {
+        None
+    };
+    if let Some(name) = &name {
+        eprintln!("Patch saved to {name}");
     }
-    // This checks again, in case files changed while the user was deciding.
-    apply(root, &diff, false).with_context(|| format!("could not apply {name}"))?;
-    Ok(true)
+    if run {
+        // This checks again, in case files changed while the user was deciding.
+        apply(root, &diff).context("could not apply the patch")?;
+        eprintln!("Patch applied.");
+        return Ok(("Patch applied.".into(), true));
+    }
+    let name = name.unwrap_or_default();
+    Ok((
+        format!("User saved the patch to {name} without applying it. Files are unchanged."),
+        false,
+    ))
 }
 
 /// Format changes as a git-style patch.
@@ -466,13 +527,9 @@ fn plan(root: &Path, patch: &str) -> Result<Files> {
     Ok(files)
 }
 
-fn apply(root: &Path, patch: &str, check: bool) -> Result<()> {
+fn apply(root: &Path, patch: &str) -> Result<()> {
     // Every file is patched in memory before the first one is written.
-    let files = plan(root, patch)?;
-    if check {
-        return Ok(());
-    }
-    for (path, (orig, new)) in files {
+    for (path, (orig, new)) in plan(root, patch)? {
         let full = root.join(path);
         if orig.is_some() {
             // Writing in place keeps the file's permissions.
@@ -504,10 +561,11 @@ mod tests {
         fs::write(&file, "a\n\nb\n").unwrap();
         let change = (Some("a\n\nb\n".into()), "a\n\nb\nc\n".into());
         let patch = render(&Files::from([("f".to_string(), change)]));
-        assert!(apply(&root, &format!("{patch}+ignored\n"), true).is_err());
-        apply(&root, &patch, false).unwrap();
+        assert!(plan(&root, &format!("{patch}+ignored\n")).is_err());
+        apply(&root, &patch).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "a\n\nb\nc\n");
-        assert!(apply(&root, &patch, true).is_err(), "must not append twice");
+        assert!(plan(&root, &patch).is_err(), "must not append twice");
+        assert!(patch_key(&root, ".git/hooks/pre-commit").is_err());
     }
 
     #[test]
@@ -532,11 +590,14 @@ mod tests {
             {"path": "empty", "old": "", "new": ""},
         ]});
         let mut shown = String::new();
-        let declined = save(&root, "m", &args, |p| {
+        let rejected = save(&root, "m", &args, |_| Choice::Reject("no".into())).unwrap();
+        assert_eq!(rejected, ("User rejected the patch: no".into(), false));
+        assert!(!root.join(".patches").exists());
+        let saved = save(&root, "m", &args, |p| {
             shown = p.into();
-            false
+            Choice::Save
         });
-        assert!(!declined.unwrap());
+        assert!(!saved.unwrap().1);
         assert_eq!(fs::read_to_string(root.join("a b.sh")).unwrap(), "one\ntwo");
         let stored = fs::read_dir(root.join(".patches"))
             .unwrap()
@@ -549,7 +610,7 @@ mod tests {
             .strip_prefix("Subject: Update\nOrigin: rig:m\n\n")
             .unwrap()
             .to_string();
-        assert!(save(&root, "m", &args, |_| true).unwrap());
+        assert!(save(&root, "m", &args, |_| Choice::Both).unwrap().1);
         assert_eq!(
             fs::read_to_string(root.join("a b.sh")).unwrap(),
             "one\nthree"
@@ -567,8 +628,8 @@ mod tests {
                 & 0o111,
             0
         );
-        assert!(apply(&root, &patch, true).is_err(), "stale patch must fail");
+        assert!(plan(&root, &patch).is_err(), "stale patch must fail");
         let evil = "diff --git a/../x b/../x\nnew file mode 100644\n--- /dev/null\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n";
-        assert!(apply(&root, evil, false).is_err());
+        assert!(apply(&root, evil).is_err());
     }
 }

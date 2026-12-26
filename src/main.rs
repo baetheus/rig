@@ -1,42 +1,24 @@
 mod perms;
+mod session;
 mod tools;
 mod ui;
 
 use anyhow::{anyhow, Result};
-use perms::Perms;
-use serde_json::{json, Value};
-use std::{collections::HashMap, env, fs, path::Path,
-          io::{self, BufRead, IsTerminal, Read, Write}};
-
-/// Strip terminal control sequences from untrusted text.
-pub fn clean(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
-}
-
-/// Prompts use stderr, so stdout can be redirected. If stdin is a pipe the
-/// answer comes from the terminal, never from the piped text.
-pub fn ask(prompt: &str) -> String {
-    eprint!("{prompt}");
-    let mut s = String::new();
-    if io::stdin().is_terminal() {
-        io::stdin().read_line(&mut s).ok();
-    } else if let Ok(tty) = fs::File::open("/dev/tty") {
-        io::BufReader::new(tty).read_line(&mut s).ok();
-    }
-    s.trim().to_lowercase()
-}
+use session::Session;
+use std::{collections::HashMap, env, fs,
+          io::{self, IsTerminal, Read, Write}};
 
 const HELP: &str = "\
 rig - a minimal AI coding harness for Chat Completions APIs
 
 USAGE:
-    rig [OPTIONS]                   Start an interactive session
+    rig [OPTIONS]                   Start an interactive prompt
     rig chat [OPTIONS] [PROMPT]...  Answer one prompt, then exit
     rig help                        Show this help
 
 COMMANDS:
     chat                   Send the prompt from arguments, stdin or both.
-                           With neither, start an interactive session.
+                           With neither, start an interactive prompt.
     help                   Show this help
 
 OPTIONS:
@@ -49,31 +31,34 @@ ENVIRONMENT:
     LLM_MODEL              Required unless --model is given
     LLM_BASE_URL           Required unless --base-url is given
     LLM_API_KEY            Optional; set it if your provider needs one
-    HOME                   Required; permissions are saved beneath it
     NO_COLOR               Disable colors and markdown rendering
 
     LLM_* variables are also read from ./.env if it exists. Flags win,
     then the shell, then .env. A base URL from .env is refused when the API
     key comes from the shell. Tools cannot access .env files.
 
-SESSION COMMANDS:
+INTERACTIVE COMMANDS:
     /help                  Show this help
     /exit                  Quit (or press Ctrl-D)
 
 TOOLS (all file access is confined to the current directory):
-    search                 Regex search with optional context lines    [savable]
-    read                   Read a file or a range of lines             [savable]
-    save                   Save a patchfile, then offer to apply it    [savable]
+    search                 Regex search with optional context lines    [rememberable]
+    read                   Read a file or a range of lines             [rememberable]
+    save                   Propose a patch to apply and/or save        [you choose]
     list_tree              List files                                  [asks every time]
     get_url                Fetch an http(s) URL                        [asks every time]
+    clarify                Ask you a list of questions                 [no permission]
 
-    Every tool asks first. Answer y (once), N (deny) or, for savable
-    tools, a (always, for this directory). Saved grants are stored in
-    ~/.config/rig/perms.json.
+    Other than clarify and save, every tool asks first. Answer y (once), N (deny) or,
+    for rememberable tools, a (always, until rig exits).
 
     When several calls need permission, answer y to allow all of them,
-    p to pick one by one, or N to deny all. Applying a patch is always
-    confirmed separately. After a patch is applied, the program exits.
+    p to pick one by one, or N to deny all. A patch is shown with the chat text
+    and description, then you choose: a (apply), s (save patchfile), b (both) or
+    r (reject, with an optional message). After a patch is applied, the program
+    exits. rig writes no other files.
+
+    If a request to the model times out, rig offers to retry it.
 
 EXAMPLES:
     rig chat \"What is the temperature in Spain?\"
@@ -102,7 +87,7 @@ fn parse_env(text: &str) -> HashMap<String, String> {
 
 /// Returns None when the arguments only asked for information.
 fn configure(args: &[String]) -> Result<Option<Config>> {
-    // .env is read into a map, never into the process, so it can't override HOME.
+    // .env is read into a map, never into the process environment.
     let dotenv = match fs::read_to_string(".env") {
         Ok(text) => parse_env(&text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
@@ -151,7 +136,6 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
     let mut missing = Vec::new();
     if model.is_none() { missing.push("LLM_MODEL (or --model)"); }
     if base.is_none() { missing.push("LLM_BASE_URL (or --base-url)"); }
-    if shell("HOME").is_none() { missing.push("HOME"); }
     if !missing.is_empty() {
         return Err(anyhow!("missing required environment: {}", missing.join(", ")));
     }
@@ -162,6 +146,12 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
         chat,
         prompt: words.join(" "),
     }))
+}
+
+fn report(result: Result<()>) {
+    if let Err(e) = result {
+        ui::error(&format!("{e:#}"));
+    }
 }
 
 fn main() -> Result<()> {
@@ -176,14 +166,9 @@ fn main() -> Result<()> {
         }
     };
     let root = env::current_dir()?.canonicalize()?;
-    let mut perms = Perms::load(&root)?;
-    let mut history = vec![json!({"role": "system", "content":
-        "You are a coding assistant. Paths are relative to the project root. \
-         To change files, call save with a subject and the edits. If the user accepts, \
-         the patch is applied and the program exits. \
-         Each round of tool calls costs the user a review, so request every call you can \
-         in a single response: for example, read all relevant files at once and put all \
-         edits in one save. Only wait when a call needs an earlier result."})];
+    let banner = format!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
+        ui::clean(&model), ui::clean(&base), root.display());
+    let mut session = Session::new(base, key, model, root);
 
     let piped = !io::stdin().is_terminal();
     if chat {
@@ -194,8 +179,7 @@ fn main() -> Result<()> {
         }
         let prompt = prompt.trim();
         if !prompt.is_empty() {
-            history.push(json!({"role": "user", "content": prompt}));
-            if let Err(e) = turn(&base, &key, &model, &root, &mut perms, &mut history) {
+            if let Err(e) = session.send(prompt) {
                 ui::error(&format!("{e:#}"));
                 std::process::exit(1);
             }
@@ -207,8 +191,7 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
-        clean(&model), clean(&base), root.display());
+    println!("{banner}");
 
     loop {
         print!("\n> ");
@@ -219,62 +202,10 @@ fn main() -> Result<()> {
             "" => continue,
             "/help" => { print!("{HELP}"); continue; }
             c if c.starts_with('/') && !c.contains(char::is_whitespace) && c.matches('/').count() == 1 => {
-                println!("unknown command {}; try /help", clean(c));
-                continue;
+                println!("unknown command {}; try /help", ui::clean(c));
             }
-            _ => {}
-        }
-        let start = history.len();
-        history.push(json!({"role": "user", "content": input.trim()}));
-        if let Err(e) = turn(&base, &key, &model, &root, &mut perms, &mut history) {
-            ui::error(&format!("{e:#}"));
-            history.truncate(start);
+            prompt => report(session.send(prompt)),
         }
     }
     Ok(())
-}
-
-fn turn(base: &str, key: &str, model: &str, root: &Path, perms: &mut Perms, history: &mut Vec<Value>) -> Result<()> {
-    for _ in 0..40 {
-        let mut req = ureq::post(&format!("{}/chat/completions", base.trim_end_matches('/')));
-        if !key.is_empty() { req = req.set("Authorization", &format!("Bearer {key}")); }
-        let body = json!({"model": model, "messages": history, "tools": tools::schema()});
-        let res: Value = match req.send_json(body) {
-            Ok(r) => r.into_json().map_err(|e| anyhow!("the server sent invalid JSON: {e}"))?,
-            Err(ureq::Error::Status(code, r)) => {
-                return Err(anyhow!(ui::api_error(code, &r.into_string().unwrap_or_default())))
-            }
-            Err(e) => return Err(anyhow!("request to {base} failed: {e}")),
-        };
-        let msg = res["choices"][0]["message"].clone();
-        if !msg.is_object() { return Err(anyhow!("unexpected response: {res}")); }
-        if let Some(text) = msg["content"].as_str().filter(|t| !t.trim().is_empty()) {
-            ui::response(text);
-        }
-        history.push(msg.clone());
-        let Some(calls) = msg["tool_calls"].as_array().filter(|c| !c.is_empty()) else { return Ok(()) };
-
-        // Reject malformed calls first, so the user is only asked about real ones.
-        let parsed: Vec<Result<(&str, Value)>> = calls.iter().map(|call| {
-            let name = call["function"]["name"].as_str().unwrap_or("");
-            if !tools::NAMES.contains(&name) { return Err(anyhow!("unknown tool '{name}'")); }
-            let args = call["function"]["arguments"].as_str().unwrap_or("{}");
-            Ok((name, serde_json::from_str(args)?))
-        }).collect();
-        let requests: Vec<(&str, String)> = parsed.iter().flatten()
-            .map(|(name, args)| (*name, ui::summary(name, args))).collect();
-        let mut decisions = perms.approve(&requests)?.into_iter();
-
-        for (call, parsed) in calls.iter().zip(parsed) {
-            let out = parsed.and_then(|(name, args)| {
-                if !decisions.next().unwrap_or(false) { return Ok("Permission denied by user.".into()); }
-                tools::run(root, model, name, &args)
-            }).unwrap_or_else(|e| {
-                ui::error(&format!("tool failed: {e:#}"));
-                format!("error: {e:#}")
-            });
-            history.push(json!({"role": "tool", "tool_call_id": call["id"], "content": out}));
-        }
-    }
-    Err(anyhow!("tool call limit reached"))
 }

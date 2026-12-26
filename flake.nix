@@ -1,5 +1,5 @@
 {
-  description = "CHANGE ME";
+  description = "rig, a minimal AI coding harness";
 
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
@@ -33,18 +33,12 @@
 
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
-              # Insert packages here
               rustToolchain
               nil
 
-              # Insert shell aliases here
               (mkScript "build" ''cargo build "$@"'')
               (mkScript "run" ''cargo run "$@"'')
             ];
-
-            shellHook = ''
-              export MY_ENV="world"
-            '';
           };
         };
     };
