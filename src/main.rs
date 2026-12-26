@@ -1,9 +1,12 @@
+mod limits;
 mod perms;
 mod session;
 mod tools;
 mod ui;
 
 use anyhow::{anyhow, Result};
+use clap::{builder::NonEmptyStringValueParser, Parser};
+use limits::Limits;
 use session::Session;
 use std::{env, fs, io::{self, IsTerminal, Read, Write}};
 
@@ -25,6 +28,9 @@ OPTIONS:
     -k, --api-key <KEY>    API key, if your provider needs one (visible in
                            shell history and process listings)
         --no-color         Disable colors and markdown rendering
+        --limit <KEY=VALUE>
+                           Change a limit; repeat or separate with commas,
+                           as in --limit rounds=80,read_lines=1000
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -35,6 +41,24 @@ CONFIGURATION:
         base_url = \"<url>\"     Required unless --base-url is given
         api_key = \"<key>\"      Optional
         no_color = true        Optional
+
+        [limits]               Optional; must come after the keys above
+        rounds = 80
+
+LIMITS (defaults):
+    rounds=40                  Tool-calling rounds per prompt
+    output_bytes=40000         Output per search, read, list_tree or get_url
+    read_lines=400             Lines per read
+    read_line_chars=500        Characters per line in read
+    read_file_bytes=5000000    read refuses files of this size or larger
+    list_entries=1000          Entries per list_tree
+    search_context_lines=20    Lines before or after each search match
+    search_line_chars=300      Characters per line in search
+    url_timeout_secs=30        get_url timeout
+    connect_timeout_secs=30    API connection timeout
+    response_timeout_secs=600  API timeout without data
+    questions=20               Questions per clarify call
+    error_chars=500            Characters shown of an unrecognized API error
 
     A base_url from .rig.toml is refused when the API key comes from
     --api-key. Tools cannot access .rig.toml or .env files.
@@ -55,10 +79,10 @@ TOOLS (all file access is confined to the current directory):
     for rememberable tools, a (always, until rig exits).
 
     When several calls need permission, answer y to allow all of them,
-    p to pick one by one, or N to deny all. A patch is shown with the chat text
-    and description, then you choose: a (apply), s (save patchfile), b (both) or
-    r (reject, with an optional message). After a patch is applied, the program
-    exits. rig writes no other files.
+    p to pick one by one, or N to deny all. A patch is shown with the chat text,
+    then you choose: a (apply), s (save patchfile), b (both) or r (reject, with
+    an optional message). After a patch is applied, the program exits. rig writes
+    no other files.
 
     If a request to the model times out, rig offers to retry it.
 
@@ -70,11 +94,45 @@ EXAMPLES:
     rig -u http://localhost:11434/v1 -m <name>
 ";
 
-struct Config { base: String, key: String, model: String, prompt: String }
+struct Config { base: String, key: String, model: String, prompt: String, limits: Limits }
+
+#[derive(Parser)]
+#[command(name = "rig", version, override_help = HELP, args_override_self = true)]
+struct Cli {
+    #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
+    model: Option<String>,
+    #[arg(short = 'u', long, value_parser = NonEmptyStringValueParser::new())]
+    base_url: Option<String>,
+    #[arg(short = 'k', long, value_parser = NonEmptyStringValueParser::new())]
+    api_key: Option<String>,
+    #[arg(long)]
+    no_color: bool,
+    #[arg(long = "limit", value_name = "KEY=VALUE", value_delimiter = ',', value_parser = parse_limit)]
+    limits: Vec<(String, u64)>,
+    /// The first word starts the prompt, and everything after it belongs to it.
+    #[arg(trailing_var_arg = true)]
+    prompt: Vec<String>,
+}
+
+fn parse_limit(text: &str) -> Result<(String, u64), String> {
+    let (name, value) = text.split_once('=')
+        .ok_or("expected key=value, separated by commas without spaces")?;
+    let (name, value) = (name.trim(), value.trim());
+    let value = value.parse().map_err(|_| format!("limit {name} needs a whole number"))?;
+    Limits::default().set(name, value).map_err(|e| e.to_string())?;
+    Ok((name.to_string(), value))
+}
 
 /// Options from either the flags or the config file.
 #[derive(Default)]
-struct Settings { model: Option<String>, base: Option<String>, key: Option<String>, no_color: bool }
+struct Settings {
+    model: Option<String>,
+    base: Option<String>,
+    key: Option<String>,
+    no_color: bool,
+    /// Applied in order, so later entries win.
+    limits: Vec<(String, u64)>,
+}
 
 fn parse_config(text: &str) -> Result<Settings> {
     // Only the message: the full error quotes the line, which may hold the key.
@@ -89,6 +147,18 @@ fn parse_config(text: &str) -> Result<Settings> {
             "no_color" => {
                 settings.no_color = value.as_bool()
                     .ok_or_else(|| anyhow!("{name} in {CONFIG} must be true or false"))?;
+                continue;
+            }
+            "limits" => {
+                let limits = value.as_table()
+                    .ok_or_else(|| anyhow!("{name} in {CONFIG} must be a table"))?;
+                for (key, value) in limits {
+                    let number = value.as_integer().and_then(|n| u64::try_from(n).ok())
+                        .ok_or_else(|| anyhow!("limit {key} in {CONFIG} must be a positive integer"))?;
+                    Limits::default().set(key, number)
+                        .map_err(|e| anyhow!("{e} in {CONFIG}"))?;
+                    settings.limits.push((key.clone(), number));
+                }
                 continue;
             }
             _ => return Err(anyhow!("unknown key '{name}' in {CONFIG}")),
@@ -112,49 +182,33 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
         base: flags.base.or(file.base),
         key: flags.key.or(file.key),
         no_color: flags.no_color || file.no_color,
+        limits: file.limits.into_iter().chain(flags.limits).collect(),
     })
 }
 
-/// Returns None when the arguments only asked for information.
-fn configure(args: &[String]) -> Result<Option<Config>> {
-    let mut flags = Settings::default();
-    let mut words = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        // The first non-flag (or `--`) starts the prompt.
-        if arg == "--" || !arg.starts_with('-') {
-            if arg != "--" { words.push(arg.clone()); }
-            words.extend(it.by_ref().cloned());
-            break;
-        }
-        if arg == "--no-color" {
-            flags.no_color = true;
-            ui::disable_color();
-            continue;
-        }
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
-            _ => (arg.as_str(), None),
-        };
-        let slot = match flag {
-            "-h" | "--help" => { print!("{HELP}"); return Ok(None); }
-            "-V" | "--version" => { println!("rig {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
-            "-m" | "--model" => &mut flags.model,
-            "-u" | "--base-url" => &mut flags.base,
-            "-k" | "--api-key" => &mut flags.key,
-            _ => return Err(anyhow!("unknown argument '{arg}'")),
-        };
-        *slot = Some(inline.or_else(|| it.next().cloned())
-            .filter(|v| !v.is_empty() && !v.starts_with('-'))
-            .ok_or_else(|| anyhow!("{flag} needs a value"))?);
+fn configure(cli: Cli) -> Result<Config> {
+    if cli.no_color {
+        ui::disable_color();
     }
+    let prompt = cli.prompt.join(" ");
+    let flags = Settings {
+        model: cli.model,
+        base: cli.base_url,
+        key: cli.api_key,
+        no_color: cli.no_color,
+        limits: cli.limits,
+    };
 
     let file = match fs::read_to_string(CONFIG) {
         Ok(text) => parse_config(&text)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
         Err(e) => return Err(anyhow!("could not read {CONFIG}: {e}")),
     };
-    let Settings { model, base, key, no_color } = merge(flags, file)?;
+    let Settings { model, base, key, no_color, limits: overrides } = merge(flags, file)?;
+    let mut limits = Limits::default();
+    for (name, value) in overrides {
+        limits.set(&name, value)?;
+    }
     if no_color {
         ui::disable_color();
     }
@@ -164,12 +218,13 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
     if !missing.is_empty() {
         return Err(anyhow!("missing required options: {}", missing.join(", ")));
     }
-    Ok(Some(Config {
+    Ok(Config {
         base: base.unwrap_or_default(),
         key: key.unwrap_or_default(),
         model: model.unwrap_or_default(),
-        prompt: words.join(" "),
-    }))
+        prompt,
+        limits,
+    })
 }
 
 fn report(result: Result<()>) {
@@ -179,10 +234,9 @@ fn report(result: Result<()>) {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Config { base, key, model, mut prompt } = match configure(&args) {
-        Ok(Some(config)) => config,
-        Ok(None) => return Ok(()),
+    // clap exits by itself for --help, --version and bad arguments.
+    let Config { base, key, model, mut prompt, limits } = match configure(Cli::parse()) {
+        Ok(config) => config,
         Err(e) => {
             ui::error(&e.to_string());
             eprintln!("\n{HELP}");
@@ -192,7 +246,7 @@ fn main() -> Result<()> {
     let root = env::current_dir()?.canonicalize()?;
     let banner = format!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
         ui::clean(&model), ui::clean(&base), root.display());
-    let mut session = Session::new(base, key, model, root);
+    let mut session = Session::new(base, key, model, root, limits);
 
     let piped = !io::stdin().is_terminal();
     if piped {
@@ -247,5 +301,25 @@ mod tests {
         assert!(merge(flags, file()).is_err());
         assert!(parse_config("modle = 'a'").is_err());
         assert!(parse_config("no_color = 'yes'").is_err());
+    }
+
+    #[test]
+    fn limit_flags_win_over_the_file() {
+        let cli = Cli::try_parse_from(
+            ["rig", "--limit", "rounds=2, questions=3", "--limit=read_lines=4", "say", "--limit"],
+        ).unwrap();
+        assert_eq!(cli.prompt, ["say", "--limit"]);
+        let file = parse_config("[limits]\nrounds = 9\nlist_entries = 5").unwrap();
+        let flags = Settings { limits: cli.limits, ..Settings::default() };
+        let mut limits = Limits::default();
+        for (name, value) in merge(flags, file).unwrap().limits {
+            limits.set(&name, value).unwrap();
+        }
+        assert_eq!((limits.rounds, limits.questions), (2, 3));
+        assert_eq!((limits.read_lines, limits.list_entries), (4, 5));
+        for bad in ["rounds=0", "nope=1", "rounds", "rounds=1,"] {
+            assert!(Cli::try_parse_from(["rig", "--limit", bad]).is_err(), "{bad}");
+        }
+        assert!(parse_config("[limits]\nrounds = -1").is_err());
     }
 }

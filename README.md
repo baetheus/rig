@@ -44,6 +44,7 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
 | `--no-color` | Disable colors and markdown rendering |
+| `--limit <KEY=VALUE>` | Change a [limit](#limits); repeat or separate with commas |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
@@ -88,6 +89,7 @@ Options are set with flags or in `./.rig.toml`, read from the directory you laun
 | `base_url` | Required unless `--base-url` is given |
 | `api_key` | Optional; set it if your provider needs one |
 | `no_color` | `true` disables colors and markdown rendering |
+| `[limits]` | Table of [limits](#limits) |
 
 To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file.
 
@@ -123,7 +125,7 @@ When several calls are waiting, you can answer `y` to allow all, `p` to pick one
 ## How edits work
 
 1. The model calls `save` with a subject and text replacements. Each `old` string must match exactly once. An empty `old` creates a new file.
-2. rig checks that the patch applies, then shows you the model's chat text, the description and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
+2. rig checks that the patch applies, then shows you the model's chat text and the patch. The patch starts with the subject, with diff markers escaped, and `Origin: rig:<model>`.
 3. You choose what to do:
    - `a` applies it, and rig exits.
    - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching your files.
@@ -146,16 +148,36 @@ Add `.patches/` to your project's `.gitignore`.
 
 ## Limits
 
-| Limit | Value |
-| --- | --- |
-| Tool-calling rounds per prompt | 40 |
-| Output per `search`, `read`, `list_tree` or `get_url` call | about 40 KB |
-| Lines per `read` | 400 (500 characters each) |
-| File size for `read` | under 5 MB |
-| Entries per `list_tree` | 1,000 |
-| `get_url` timeout | 30 seconds |
-| API timeout | 30 seconds to connect, 10 minutes without data |
-| Questions per `clarify` call | 20 |
+| Key | Limit | Default |
+| --- | --- | --- |
+| `rounds` | Tool-calling rounds per prompt | 40 |
+| `output_bytes` | Output per `search`, `read`, `list_tree` or `get_url` call | 40000 |
+| `read_lines` | Lines per `read` | 400 |
+| `read_line_chars` | Characters per line in `read` | 500 |
+| `read_file_bytes` | `read` refuses files of this size or larger | 5000000 |
+| `list_entries` | Entries per `list_tree` | 1000 |
+| `search_context_lines` | Lines before or after each `search` match | 20 |
+| `search_line_chars` | Characters per line in `search` | 300 |
+| `url_timeout_secs` | `get_url` timeout | 30 |
+| `connect_timeout_secs` | API connection timeout | 30 |
+| `response_timeout_secs` | API timeout without data | 600 |
+| `questions` | Questions per `clarify` call | 20 |
+| `error_chars` | Characters shown of an unrecognized API error | 500 |
+
+Values are whole numbers from 1 to 4294967295. Set them with flags:
+
+```sh
+rig --limit rounds=80,read_lines=1000
+rig --limit rounds=80 --limit read_lines=1000
+```
+
+Or in `.rig.toml`, after the other keys. Flags win for each key.
+
+```toml
+[limits]
+rounds = 80
+read_lines = 1000
+```
 
 Responses are not streamed.
 

@@ -125,11 +125,11 @@ pub fn response(text: &str) {
     }
 }
 
-pub fn api_error(code: u16, body: &str) -> String {
+pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
     let json: Value = serde_json::from_str(body).unwrap_or_default();
     let detail = json["error"]["message"].as_str().or(json["error"].as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| body.trim().chars().take(500).collect());
+        .unwrap_or_else(|| body.trim().chars().take(max_chars).collect());
     let hint = match code {
         401 | 403 => "\nhint: check the API key",
         404 => "\nhint: check the base URL and model name",

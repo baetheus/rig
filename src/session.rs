@@ -1,6 +1,6 @@
 //! The conversation, held in memory: API requests and tool calls.
 
-use crate::{perms, tools, ui};
+use crate::{limits::Limits, perms, tools, ui};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_ROUNDS: usize = 40;
 const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
     To change files, call save with a subject and the edits. If the user accepts and applies it, \
     the program exits. \
@@ -52,22 +51,24 @@ pub struct Session {
     perms: perms::Perms,
     agent: ureq::Agent,
     history: Vec<Value>,
+    limits: Limits,
 }
 
 impl Session {
-    pub fn new(base: String, key: String, model: String, root: PathBuf) -> Self {
+    pub fn new(base: String, key: String, model: String, root: PathBuf, limits: Limits) -> Self {
         Self {
             perms: perms::Perms::default(),
             // Responses aren't streamed, so allow a long silence before giving up.
             agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(30))
-                .timeout_read(Duration::from_secs(600))
+                .timeout_connect(Duration::from_secs(limits.connect_timeout_secs as u64))
+                .timeout_read(Duration::from_secs(limits.response_timeout_secs as u64))
                 .build(),
             history: vec![json!({"role": "system", "content": SYSTEM})],
             base,
             key,
             model,
             root,
+            limits,
         }
     }
 
@@ -85,7 +86,7 @@ impl Session {
 
     /// Request messages and run their tool calls until the model is done.
     fn turn(&mut self) -> Result<()> {
-        for _ in 0..MAX_ROUNDS {
+        for _ in 0..self.limits.rounds {
             let msg = self.complete()?;
             let (results, applied) = self.answer(&msg);
             self.history.push(msg);
@@ -142,7 +143,8 @@ impl Session {
             Err(ureq::Error::Status(code, r)) => {
                 return Err(anyhow!(ui::api_error(
                     code,
-                    &r.into_string().unwrap_or_default()
+                    &r.into_string().unwrap_or_default(),
+                    self.limits.error_chars
                 )));
             }
             Err(ureq::Error::Transport(e)) => return Err(self.failure(&e)),
@@ -204,7 +206,9 @@ impl Session {
             .iter()
             .flatten()
             .filter(|(name, _)| *name == "clarify")
-            .flat_map(|(_, args)| tools::questions(args).unwrap_or_default())
+            .flat_map(|(_, args)| {
+                tools::questions(args, self.limits.questions).unwrap_or_default()
+            })
             .collect();
         let mut answers = ui::clarify(&questions).into_iter();
 
@@ -216,7 +220,7 @@ impl Session {
                 let out = parsed
                     .and_then(|(name, args)| {
                         if name == "clarify" {
-                            let pairs: Vec<String> = tools::questions(&args)?
+                            let pairs: Vec<String> = tools::questions(&args, self.limits.questions)?
                                 .iter()
                                 .zip(answers.by_ref())
                                 .map(|(q, a)| format!("Q: {q}\nA: {a}"))
@@ -241,7 +245,7 @@ impl Session {
                             applied = done;
                             return Ok(out);
                         }
-                        tools::run(&self.root, name, &args)
+                        tools::run(&self.root, name, &args, &self.limits)
                     })
                     .unwrap_or_else(|e| {
                         ui::error(&format!("tool failed: {e:#}"));

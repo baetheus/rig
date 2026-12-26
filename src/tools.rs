@@ -1,4 +1,5 @@
-use crate::ui::{bold, clean, read_answer};
+use crate::limits::Limits;
+use crate::ui::{clean, read_answer};
 use anyhow::{bail, ensure, Context, Result};
 use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
 use diffy::{DiffOptions, PatchFormatter};
@@ -15,8 +16,6 @@ use std::{
 };
 
 pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "clarify"];
-const MAX_LINES: usize = 400;
-const MAX_BYTES: usize = 40_000;
 
 pub fn schema() -> Value {
     let s = json!({"type": "string"});
@@ -66,9 +65,9 @@ pub fn schema() -> Value {
     ])
 }
 
-pub fn questions(a: &Value) -> Result<Vec<String>> {
+pub fn questions(a: &Value, max: usize) -> Result<Vec<String>> {
     let list = a["questions"].as_array().context("missing 'questions'")?;
-    ensure!((1..=20).contains(&list.len()), "ask 1 to 20 questions");
+    ensure!((1..=max).contains(&list.len()), "ask 1 to {max} questions");
     list.iter()
         .map(|q| q.as_str().map(String::from).context("questions must be strings"))
         .collect()
@@ -131,9 +130,9 @@ fn walk(dir: &Path) -> Walk {
         .build()
 }
 
-fn cap(mut s: String) -> String {
-    if s.len() > MAX_BYTES {
-        let mut i = MAX_BYTES;
+fn cap(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut i = max;
         while !s.is_char_boundary(i) {
             i -= 1;
         }
@@ -150,6 +149,7 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
 struct Hits<'a> {
     file: String,
     out: &'a mut String,
+    limits: &'a Limits,
 }
 
 impl Hits<'_> {
@@ -157,14 +157,14 @@ impl Hits<'_> {
         let line: String = String::from_utf8_lossy(bytes)
             .trim_end()
             .chars()
-            .take(300)
+            .take(self.limits.search_line_chars)
             .collect();
         self.out.push_str(&format!(
             "{}{sep}{}{sep}{line}\n",
             self.file,
             n.unwrap_or(0)
         ));
-        self.out.len() < MAX_BYTES
+        self.out.len() < self.limits.output_bytes
     }
 }
 
@@ -179,13 +179,16 @@ impl Sink for Hits<'_> {
 }
 
 /// Run a read-only tool.
-pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
+pub fn run(root: &Path, name: &str, a: &Value, limits: &Limits) -> Result<String> {
     let dir = || resolve(root, a["path"].as_str().unwrap_or("."));
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
     match name {
         "search" => {
             let matcher = RegexMatcher::new_line_matcher(str_arg(a, "pattern")?)?;
-            let ctx = |k| a[k].as_u64().unwrap_or(0).min(20) as usize;
+            let ctx = |k| {
+                let lines = a[k].as_u64().unwrap_or(0);
+                lines.min(limits.search_context_lines as u64) as usize
+            };
             let mut searcher = SearcherBuilder::new()
                 .before_context(ctx("before"))
                 .after_context(ctx("after"))
@@ -199,23 +202,24 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
                 let sink = Hits {
                     file: rel(e.path()),
                     out: &mut out,
+                    limits,
                 };
                 searcher.search_path(&matcher, e.path(), sink).ok();
-                if out.len() >= MAX_BYTES {
+                if out.len() >= limits.output_bytes {
                     break;
                 }
             }
             Ok(if out.is_empty() {
                 "no matches".into()
             } else {
-                cap(out)
+                cap(out, limits.output_bytes)
             })
         }
         "list_tree" => {
             let mut items = walk(&dir()?).flatten().skip(1);
             let mut out: String = items
                 .by_ref()
-                .take(1000)
+                .take(limits.list_entries)
                 .map(|e| {
                     let slash = if e.file_type().is_some_and(|t| t.is_dir()) {
                         "/"
@@ -228,21 +232,22 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
             if items.next().is_some() {
                 out.push_str("[truncated]\n");
             }
-            Ok(cap(out))
+            Ok(cap(out, limits.output_bytes))
         }
         "read" => {
             let path = resolve(root, str_arg(a, "path")?)?;
             let meta = fs::metadata(&path)?;
             ensure!(
-                meta.is_file() && meta.len() < 5_000_000,
-                "not a regular file under 5 MB"
+                meta.is_file() && meta.len() < limits.read_file_bytes as u64,
+                "not a regular file under {} bytes",
+                limits.read_file_bytes
             );
             let text = fs::read_to_string(path)?;
             let total = text.lines().count();
             let start = a["start"].as_u64().unwrap_or(1).max(1) as usize;
             let end = (a["end"].as_u64().map_or(total, |e| e as usize))
                 .min(total)
-                .min(start.saturating_add(MAX_LINES - 1));
+                .min(start.saturating_add(limits.read_lines - 1));
             let mut out: String = text
                 .lines()
                 .enumerate()
@@ -252,12 +257,12 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
                     format!(
                         "{:>5}\t{}\n",
                         i + 1,
-                        l.chars().take(500).collect::<String>()
+                        l.chars().take(limits.read_line_chars).collect::<String>()
                     )
                 })
                 .collect();
             out.push_str(&format!("[lines {start}-{end} of {total}]"));
-            Ok(cap(out))
+            Ok(cap(out, limits.output_bytes))
         }
         "get_url" => {
             let url = str_arg(a, "url")?;
@@ -268,7 +273,7 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
             // No redirects: the user approved this URL, not wherever it points.
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(limits.url_timeout_secs as u64))
                 .build();
             let res = agent.get(url).call()?;
             if (300..400).contains(&res.status()) {
@@ -279,9 +284,12 @@ pub fn run(root: &Path, name: &str, a: &Value) -> Result<String> {
             }
             let mut buf = Vec::new();
             res.into_reader()
-                .take(MAX_BYTES as u64 + 1)
+                .take(limits.output_bytes as u64 + 1)
                 .read_to_end(&mut buf)?;
-            Ok(cap(String::from_utf8_lossy(&buf).into_owned()))
+            Ok(cap(
+                String::from_utf8_lossy(&buf).into_owned(),
+                limits.output_bytes,
+            ))
         }
         _ => bail!("unknown tool"),
     }
@@ -412,8 +420,6 @@ pub enum Choice {
 }
 
 pub fn choose(patch: &str) -> Choice {
-    let subject = patch.lines().next().and_then(|l| l.strip_prefix("Subject: ")).unwrap_or_default();
-    eprintln!("\n{} {}", bold("Description:"), clean(subject));
     eprintln!("\n{}", clean(patch));
     // With no one to ask, write nothing.
     let Some(answer) = read_answer("[a]pply, [s]ave patchfile, [b]oth, or [R]eject: ") else {
