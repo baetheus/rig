@@ -71,6 +71,9 @@ pub struct Mode {
     /// Run without asking anything (see UNATTENDED MODE)
     #[arg(short = 'U', long)]
     pub unattended: bool,
+    /// Print API request and response headers and bodies to stderr
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 /// The limits: the [limits] table and its flags.
@@ -452,6 +455,7 @@ mod tests {
             "--rounds <N>",
             "[default: 40]",
             "--unattended",
+            "--verbose",
             "hidden_files = [\"..\"]",
         ] {
             assert!(help.contains(text), "{text}\n{help}");

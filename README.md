@@ -31,6 +31,7 @@ rig [OPTIONS] [PROMPT]...
 | `-c`, `--config <FILE>` | Read this [config file](#configuration) instead of `./.rig.toml` |
 | `--rounds <N>`, `--read-lines <N>`, … | Change a [limit](#limits) |
 | `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
+| `-v`, `--verbose` | Print API [request and response](#verbose-output) headers and bodies to stderr |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
@@ -39,6 +40,18 @@ rig "Where is the config parsed?"
 cat build.log | rig "why did this fail?"
 rig "Summarize this project" > summary.md
 ```
+
+### Verbose output
+
+```sh
+rig --verbose "Where is the config parsed?" 2> rig.log
+```
+
+`--verbose` prints every API request and response to stderr, including retries.
+JSON bodies are indented, and the API key is shown as `[redacted]`. Headers that
+the HTTP library adds itself, such as `Host` and `Content-Length`, are not shown.
+Bodies hold the whole conversation, including file contents, so take care when
+sharing a log. `get_url` requests are not printed.
 
 ### Unattended mode
 

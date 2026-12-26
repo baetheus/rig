@@ -41,6 +41,8 @@ pub struct Session {
     limits: Limits,
     /// Never ask the user anything.
     unattended: bool,
+    /// Print each API request and response.
+    verbose: bool,
 }
 
 impl Session {
@@ -79,6 +81,7 @@ impl Session {
             hidden: hidden_files,
             limits,
             unattended: mode.unattended,
+            verbose: mode.verbose,
         }
     }
 
@@ -128,12 +131,28 @@ impl Session {
         let failed = |e: &ureq::Error| {
             (format!("request to {} failed: {e}", self.base), timed_out(e))
         };
+        let mut headers = vec![("content-type", "application/json; charset=utf-8".to_string())];
+        if !self.key.is_empty() {
+            headers.push(("authorization", format!("Bearer {}", self.key)));
+        }
         let (started, bytes) = loop {
+            if self.verbose {
+                // The key stays out of terminals and logs.
+                let shown: Vec<(&str, &[u8])> = headers
+                    .iter()
+                    .map(|(name, value)| match *name {
+                        "authorization" => (*name, &b"Bearer [redacted]"[..]),
+                        _ => (*name, value.as_bytes()),
+                    })
+                    .collect();
+                let sent = serde_json::to_vec(&body)?;
+                ui::http(&format!("> POST {url}"), &shown, &sent);
+            }
             let started = Instant::now();
             // What went wrong, and whether sending again could help.
             let mut req = self.agent.post(&url);
-            if !self.key.is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", self.key));
+            for (name, value) in &headers {
+                req = req.header(*name, value.as_str());
             }
             let (failure, transient) = match req.send_json(&body) {
                 Ok(mut r) => {
@@ -141,6 +160,16 @@ impl Session {
                     // Read first, so a timeout isn't reported as invalid JSON.
                     let mut bytes = Vec::new();
                     let read = r.body_mut().as_reader().read_to_end(&mut bytes);
+                    // Shown even if reading failed, with whatever arrived.
+                    if self.verbose {
+                        let received: Vec<(&str, &[u8])> = r
+                            .headers()
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+                            .collect();
+                        let status = format!("< {:?} {}", r.version(), r.status());
+                        ui::http(&status, &received, &bytes);
+                    }
                     match read {
                         _ if code >= 400 => {
                             let body = String::from_utf8_lossy(&bytes);

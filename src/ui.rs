@@ -52,6 +52,24 @@ pub fn start(base_url: &str, model: &str, unattended: bool, system: &str, prompt
     }
 }
 
+/// Print an HTTP request or response.
+pub fn http(first_line: &str, headers: &[(&str, &[u8])], body: &[u8]) {
+    eprintln!("\n{}", http_message(first_line, headers, body));
+}
+
+/// JSON bodies are indented. All of it is cleaned, as the server is untrusted.
+fn http_message(first_line: &str, headers: &[(&str, &[u8])], body: &[u8]) -> String {
+    let mut out = format!("{first_line}\n");
+    for (name, value) in headers {
+        out += &format!("{name}: {}\n", String::from_utf8_lossy(value));
+    }
+    let body = match serde_json::from_slice::<Value>(body) {
+        Ok(json) => format!("{json:#}"),
+        Err(_) => String::from_utf8_lossy(body).into_owned(),
+    };
+    clean(&format!("{out}\n{body}"))
+}
+
 /// Print a count line, then the indented items. Prints nothing if there are none.
 pub fn group(items: &[String], one: &str, many: &str) {
     if items.is_empty() {
@@ -205,6 +223,16 @@ mod tests {
             "[2024-02-29 01:01:01 UTC | round 3 | 1.5s | tokens: 10 in (0 cached), 2 out]"
         );
         assert!(header(now, &Value::Null, 1, Duration::ZERO).ends_with("tokens: not reported]"));
+    }
+
+    #[test]
+    fn http_messages() {
+        let headers: [(&str, &[u8]); 1] = [("a", b"b")];
+        assert_eq!(
+            http_message("> x", &headers, b"{\"k\":1}"),
+            "> x\na: b\n\n{\n  \"k\": 1\n}"
+        );
+        assert_eq!(http_message("< x", &[], b"\x1b"), "< x\n\n\\u{1b}");
     }
 
     #[test]
