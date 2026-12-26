@@ -137,15 +137,15 @@ fn http_message(first_line: &str, headers: &[(&str, &[u8])], body: &[u8]) -> Str
     clean(&format!("{out}\n{body}"))
 }
 
-/// Print a count line, then the indented items. Prints nothing if there are none.
+/// Print a count line, then the numbered items. Prints nothing if there are none.
 pub fn group(items: &[String], one: &str, many: &str) {
     if items.is_empty() {
         return;
     }
     let what = if items.len() == 1 { one } else { many };
     eprintln!("\n{} {what}:", items.len());
-    for item in items {
-        eprintln!("  {item}");
+    for (n, item) in items.iter().enumerate() {
+        eprintln!("  {}. {item}", n + 1);
     }
 }
 
