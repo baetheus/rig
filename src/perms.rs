@@ -23,6 +23,19 @@ fn target(tool: &str, args: &Value) -> Option<Target> {
     Some((tool.to_string(), pattern, path))
 }
 
+/// Decide without asking: reading the project is allowed, and nothing else.
+pub fn unattended(calls: &[(&str, &Value)]) -> Vec<bool> {
+    calls
+        .iter()
+        .map(|&(tool, args)| {
+            let allowed = matches!(tool, "search" | "read" | "list_tree");
+            let verdict = if allowed { "allowed" } else { "denied" };
+            eprintln!("{verdict}: {}", ui::summary(tool, args));
+            allowed
+        })
+        .collect()
+}
+
 /// Targets that are allowed until rig exits. Nothing is stored on disk.
 #[derive(Default)]
 pub struct Perms { granted: BTreeSet<Target> }
@@ -98,6 +111,13 @@ mod tests {
         let out = p.approve_with(calls, |_| it.next().expect("extra prompt").to_string());
         assert!(it.next().is_none(), "unused answer");
         out
+    }
+
+    #[test]
+    fn unattended_only_reads() {
+        let args = json!({});
+        let calls = ["search", "read", "list_tree", "get_url"].map(|t| (t, &args));
+        assert_eq!(unattended(&calls), [true, true, true, false]);
     }
 
     #[test]

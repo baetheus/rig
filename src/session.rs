@@ -19,6 +19,11 @@ pub const SYSTEM: &str = "You are a coding assistant. Paths are relative to the 
     edits in one save. Only wait when a call needs an earlier result. \
     When requirements are unclear, put all your questions in one ask call.";
 
+/// Added to the system prompt in unattended mode.
+pub const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
+    so make reasonable assumptions, and get_url is denied. The first successful save \
+    prints the patch and ends the session, so include every change in it.";
+
 /// Whether an error, or anything that caused it, is an I/O timeout.
 fn timed_out(error: &(dyn Error + 'static)) -> bool {
     std::iter::successors(Some(error), |&e| e.source()).any(|e| {
@@ -42,6 +47,8 @@ pub struct Session {
     limits: Limits,
     /// Prompts sent so far, including ones that failed.
     prompts: usize,
+    /// Never ask the user anything.
+    pub unattended: bool,
 }
 
 impl Session {
@@ -67,6 +74,7 @@ impl Session {
             root,
             limits,
             prompts: 0,
+            unattended: false,
         }
     }
 
@@ -90,7 +98,10 @@ impl Session {
             // At the limit, the user can allow as many rounds again.
             if round > 0 && round % self.limits.rounds == 0 {
                 let prompt = format!("\n{round} tool-calling rounds used. Continue? [y/N]: ");
-                ensure!(ui::choice(&prompt) == "y", "tool call limit reached");
+                ensure!(
+                    !self.unattended && ui::choice(&prompt) == "y",
+                    "tool call limit reached"
+                );
             }
             round += 1;
             let msg = self.request(round)?;
@@ -111,7 +122,8 @@ impl Session {
             req = req.set("Authorization", &format!("Bearer {}", self.key));
         }
         let mut body =
-            json!({"model": self.model, "messages": self.history, "tools": tools::schema()});
+            json!({"model": self.model, "messages": self.history,
+                "tools": tools::schema(self.unattended)});
         // Routes a project's requests to the same cache. Other providers may reject the field.
         if url.starts_with("https://api.openai.com/") {
             let id = tools::content_hash(&self.root.display().to_string());
@@ -141,6 +153,7 @@ impl Session {
                 Err(ureq::Error::Transport(e)) => failed(&e),
             };
             let retry = transient
+                && !self.unattended
                 && ui::choice(&format!("{}\nRetry the request? [y/N]: ", ui::clean(&failure))) == "y";
             if !retry {
                 return Err(anyhow!(failure));
@@ -164,7 +177,12 @@ impl Session {
             .unwrap_or_default();
         // With a patch to review, hold the text so it is shown right above it.
         let mut text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
-        if !calls.iter().any(|c| c["function"]["name"] == "save") {
+        if self.unattended && !calls.is_empty() {
+            // Keep stdout for the patch.
+            if let Some(text) = text.take() {
+                eprintln!("{}", ui::clean(text));
+            }
+        } else if !calls.iter().any(|c| c["function"]["name"] == "save") {
             if let Some(text) = text.take() {
                 ui::response(text);
             }
@@ -175,7 +193,7 @@ impl Session {
             .iter()
             .map(|call| {
                 let name = call["function"]["name"].as_str().unwrap_or("");
-                if !tools::NAMES.contains(&name) {
+                if !tools::NAMES.contains(&name) || (self.unattended && name == "ask") {
                     return Err(anyhow!("unknown tool '{name}'"));
                 }
                 let args = call["function"]["arguments"].as_str().unwrap_or("{}");
@@ -190,7 +208,12 @@ impl Session {
             .filter(|(name, _)| !matches!(*name, "ask" | "save"))
             .map(|(name, args)| (*name, args))
             .collect();
-        let mut decisions = self.perms.approve(&requests).into_iter();
+        let mut decisions = if self.unattended {
+            perms::unattended(&requests)
+        } else {
+            self.perms.approve(&requests)
+        }
+        .into_iter();
         let questions: Vec<String> = parsed
             .iter()
             .flatten()
@@ -218,7 +241,11 @@ impl Session {
                         // save has no permission prompt: the choice about the patch is it.
                         let allowed = name == "save" || decisions.next().unwrap_or(false);
                         if !allowed {
-                            return Ok("Permission denied by user.".into());
+                            return Ok(if self.unattended {
+                                "Permission denied in unattended mode.".into()
+                            } else {
+                                "Permission denied by user.".into()
+                            });
                         }
                         if name == "save" {
                             let (out, done) =
@@ -226,7 +253,11 @@ impl Session {
                                     if let Some(text) = text.take() {
                                         ui::response(text);
                                     }
-                                    tools::choose(patch)
+                                    if self.unattended {
+                                        tools::Choice::Print
+                                    } else {
+                                        tools::choose(patch)
+                                    }
                                 })?;
                             if done {
                                 io::stdout().flush().ok();

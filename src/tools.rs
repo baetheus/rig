@@ -11,14 +11,15 @@ use std::{
     collections::BTreeMap,
     fs,
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
 pub const NAMES: [&str; 6] = ["search", "list_tree", "read", "get_url", "save", "ask"];
 
-pub fn schema() -> Value {
+/// The tools offered to the model. No one can be asked in unattended mode.
+pub fn schema(unattended: bool) -> Value {
     let s = json!({"type": "string"});
     let n = json!({"type": "integer", "minimum": 0});
     let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
@@ -26,7 +27,7 @@ pub fn schema() -> Value {
         "name": name, "description": desc,
         "parameters": {"type": "object", "properties": props, "required": req}}})
     };
-    json!([
+    let mut tools = json!([
         f(
             "search",
             "Regex search of files, respecting .gitignore",
@@ -63,7 +64,11 @@ pub fn schema() -> Value {
             json!({"questions": {"type": "array", "items": s}}),
             &["questions"]
         ),
-    ])
+    ]);
+    if let Some(list) = tools.as_array_mut() {
+        list.retain(|t| !(unattended && t["function"]["name"] == "ask"));
+    }
+    tools
 }
 
 pub fn questions(a: &Value, max: usize) -> Result<Vec<String>> {
@@ -411,6 +416,8 @@ pub enum Choice {
     Apply,
     Save,
     Reject(String),
+    /// Write the patch to stdout and finish, as in unattended mode.
+    Print,
 }
 
 pub fn choose(patch: &str) -> Choice {
@@ -427,7 +434,7 @@ pub fn choose(patch: &str) -> Choice {
 }
 
 /// Build and check a patch, then do what the user chooses. Returns the result
-/// for the model, and whether the patch was applied.
+/// for the model, and whether rig is done: the patch was applied or printed.
 pub fn save(
     root: &Path,
     model: &str,
@@ -444,6 +451,15 @@ pub fn save(
             apply(root, &files).context("could not apply the patch")?;
             eprintln!("Patch applied.");
             return Ok(("Patch applied.".into(), true));
+        }
+        Choice::Print => {
+            // Exact when redirected, but never able to drive a terminal.
+            let mut out = io::stdout();
+            let shown = if out.is_terminal() { clean(&patch) } else { patch };
+            out.write_all(shown.as_bytes())
+                .and_then(|()| out.flush())
+                .context("could not print the patch")?;
+            return Ok(("Patch printed.".into(), true));
         }
         Choice::Save => {
             let name = store(root, &patch)?;

@@ -32,6 +32,7 @@ OPTIONS:
         --limit <KEY=VALUE>
                            Change a limit; repeat or separate with commas,
                            as in --limit rounds=80,read_lines=1000
+    -U, --unattended       Run without asking anything (see UNATTENDED MODE)
     -h, --help             Show this help
     -V, --version          Show the version
 
@@ -82,7 +83,15 @@ TOOLS (all file access is confined to the current directory):
     If a request to the model times out, or gets HTTP 429 or 5xx, rig offers to
     retry it. At the rounds limit, rig asks whether to continue.
 
+UNATTENDED MODE (-U, --unattended; needs a prompt):
+    search, read and list_tree are allowed, get_url is denied and ask is not
+    offered. The first patch is printed to stdout and rig exits, without
+    applying it or writing any file. Chat text that comes with tool calls goes
+    to stderr. Failed requests are not retried, and the rounds limit ends the
+    run with an error.
+
 EXAMPLES:
+    rig --unattended \"Fix the typos\" > fix.patch
     rig \"Where is the config parsed?\"
     cat build.log | rig \"why did this fail?\"
     rig \"Summarize this project\" > summary.md
@@ -106,6 +115,7 @@ struct Config {
     system: String,
     prompt: String,
     limits: Limits,
+    unattended: bool,
 }
 
 #[derive(Parser)]
@@ -113,6 +123,9 @@ struct Config {
 struct Cli {
     #[command(flatten)]
     flags: Settings,
+    /// Only a flag, so a project's config file can't turn it on.
+    #[arg(short = 'U', long)]
+    unattended: bool,
     /// The first word starts the prompt, and everything after it belongs to it.
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
@@ -222,12 +235,13 @@ fn configure(cli: Cli) -> Result<Config> {
         system: system_prompt.unwrap_or_else(|| session::SYSTEM.to_string()),
         prompt,
         limits,
+        unattended: cli.unattended,
     })
 }
 
 fn main() -> Result<()> {
     // clap exits by itself for --help, --version and bad arguments.
-    let Config { base, key, model, system, mut prompt, limits } = match configure(Cli::parse()) {
+    let Config { base, key, model, mut system, mut prompt, limits, unattended } = match configure(Cli::parse()) {
         Ok(config) => config,
         Err(e) => {
             ui::error(&e.to_string());
@@ -238,7 +252,11 @@ fn main() -> Result<()> {
     let root = env::current_dir()?.canonicalize()?;
     let banner = format!("rig: {} via {} in {}\nType /help for help, /exit to quit.",
         ui::clean(&model), ui::clean(&base), root.display());
+    if unattended {
+        system = format!("{system}\n\n{}", session::UNATTENDED);
+    }
     let mut session = Session::new(base, key, model, system, root, limits);
+    session.unattended = unattended;
 
     let piped = !io::stdin().is_terminal();
     if piped {
@@ -254,7 +272,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if piped {
+    if piped || unattended {
         ui::error("empty prompt");
         std::process::exit(2);
     }

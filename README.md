@@ -44,6 +44,7 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
 | `--limit <KEY=VALUE>` | Change a [limit](#limits); repeat or separate with commas |
+| `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
@@ -69,6 +70,22 @@ rig "Summarize this project" > summary.md
 With both arguments and piped input, the input is appended to the prompt.
 
 Permission prompts go to stderr, so redirected stdout stays free of them. When stdin is a pipe, your answers are read from the terminal, never from the piped text. Without a terminal, anything not already allowed is denied.
+
+### Unattended mode
+
+```sh
+rig --unattended "Fix the typos" > fix.patch
+```
+
+For scripts, `--unattended` never asks you anything. It needs a prompt, from arguments or stdin.
+
+- `search`, `read` and `list_tree` are allowed, still confined to the current directory.
+- `get_url` is denied, and `ask` is not offered.
+- The first patch is printed to stdout and rig exits. Nothing is applied or written to `.patches/`.
+- Chat text that comes with tool calls goes to stderr. A final answer without a patch goes to stdout.
+- Failed requests are not retried, and reaching the `rounds` limit is an error.
+
+Allowed files are sent to your API provider without review, so check what the directory holds first. It can only be turned on with the flag, not in `.rig.toml`.
 
 ### Local and alternative providers
 
