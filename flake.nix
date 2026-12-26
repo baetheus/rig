@@ -96,6 +96,7 @@
             packages = with pkgs; [
               rustToolchain
               nil
+              self'.packages.rig
             ];
             shellHook = ''
               if [ -f .env ]; then
