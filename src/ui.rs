@@ -1,16 +1,10 @@
+use crate::tools;
 use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, IsTerminal},
-    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-static NO_COLOR: AtomicBool = AtomicBool::new(false);
-
-/// Turn off colors and markdown rendering.
-pub fn disable_color() {
-    NO_COLOR.store(true, Ordering::Relaxed);
-}
 
 /// Make control and text-direction characters visible, so untrusted text can't
 /// drive the terminal or hide what a patch contains.
@@ -56,7 +50,7 @@ fn clarify_with(questions: &[String], mut read: impl FnMut(&str) -> Option<Strin
     }
     let total = questions.len();
     let line = |n: usize| format!("{}. {}", n + 1, clean(&questions[n]).replace('\n', " "));
-    eprintln!("\n{}", bold(&format!("The assistant has {total} question(s):")));
+    eprintln!("\nThe assistant has {total} question(s):");
     for n in 0..total {
         eprintln!("  {}", line(n));
     }
@@ -64,10 +58,10 @@ fn clarify_with(questions: &[String], mut read: impl FnMut(&str) -> Option<Strin
     let mut todo: Vec<usize> = (0..total).collect();
     'answering: loop {
         for &n in &todo {
-            eprintln!("\n{}", bold(&line(n)));
+            eprintln!("\n{}", line(n));
             answers[n] = read("> ").unwrap_or_default();
         }
-        eprintln!("\n{}", bold("Your answers:"));
+        eprintln!("\nYour answers:");
         for (n, answer) in answers.iter().enumerate() {
             eprintln!("  {}\n     {}", line(n), clean(answer));
         }
@@ -88,41 +82,42 @@ fn clarify_with(questions: &[String], mut read: impl FnMut(&str) -> Option<Strin
     answers.into_iter().map(|a| if a.is_empty() { "(no answer)".into() } else { a }).collect()
 }
 
-/// Report token counts, including how many the provider served from its cache.
-pub fn usage(usage: &Value) {
-    let Some(input) = usage["prompt_tokens"].as_u64() else { return };
-    let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
-        .or(usage["prompt_cache_hit_tokens"].as_u64())
-        .unwrap_or(0);
-    let output = usage["completion_tokens"].as_u64().unwrap_or(0);
-    eprintln!("{}", dim(&format!("  tokens: {input} in ({cached} cached), {output} out")));
+/// Print the line that starts each response from the model.
+pub fn metadata(usage: &Value, prompt: usize, round: usize, elapsed: Duration) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    eprintln!("\n{}", header(now, usage, prompt, round, elapsed));
 }
 
-fn color(tty: bool) -> bool {
-    tty && !NO_COLOR.load(Ordering::Relaxed)
+/// Token counts include how many the provider served from its cache.
+fn header(now: u64, usage: &Value, prompt: usize, round: usize, elapsed: Duration) -> String {
+    let tokens = match usage["prompt_tokens"].as_u64() {
+        Some(input) => {
+            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64()
+                .or(usage["prompt_cache_hit_tokens"].as_u64())
+                .unwrap_or(0);
+            let output = usage["completion_tokens"].as_u64().unwrap_or(0);
+            format!("{input} in ({cached} cached), {output} out")
+        }
+        None => "not reported".into(),
+    };
+    format!(
+        "[{} {:02}:{:02}:{:02} UTC | prompt {prompt}, round {round} | {:.1}s | tokens: {tokens}]",
+        tools::date(now / 86_400),
+        now / 3600 % 24,
+        now / 60 % 60,
+        now % 60,
+        elapsed.as_secs_f64(),
+    )
 }
-
-fn paint(code: &str, text: &str) -> String {
-    if color(io::stderr().is_terminal()) { format!("\x1b[{code}m{text}\x1b[0m") } else { text.into() }
-}
-
-pub fn dim(text: &str) -> String { paint("2", text) }
-pub fn bold(text: &str) -> String { paint("1", text) }
 
 pub fn error(message: &str) {
     let message = clean(message).replace('\n', "\n  ");
-    eprintln!("{} {message}", paint("1;31", "error:"));
+    eprintln!("error: {message}");
 }
 
-/// Render markdown on a terminal; leave it untouched when redirected.
+/// Show the model's text as written.
 pub fn response(text: &str) {
-    let text = clean(text);
-    if color(io::stdout().is_terminal()) {
-        println!();
-        termimad::print_text(&text);
-    } else {
-        println!("{text}");
-    }
+    println!("{}", clean(text));
 }
 
 pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
@@ -178,6 +173,17 @@ mod tests {
         let out = clarify_with(&questions, |_| input.next().map(str::to_string));
         assert_eq!(out, ["one", "two"]);
         assert_eq!(clarify_with(&questions, |_| None), ["(no answer)", "(no answer)"]);
+    }
+
+    #[test]
+    fn response_header() {
+        let now = 19_782 * 86_400 + 3_661;
+        let usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
+        assert_eq!(
+            header(now, &usage, 2, 3, Duration::from_millis(1500)),
+            "[2024-02-29 01:01:01 UTC | prompt 2, round 3 | 1.5s | tokens: 10 in (0 cached), 2 out]"
+        );
+        assert!(header(now, &Value::Null, 1, 1, Duration::ZERO).ends_with("tokens: not reported]"));
     }
 
     #[test]

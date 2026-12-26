@@ -1,6 +1,6 @@
 //! The conversation, held in memory: API requests and tool calls.
 
-use crate::{limits::Limits, perms, tools, ui};
+use crate::{limits::Limits, perms::{self, Decision}, tools, ui};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SYSTEM: &str = "You are a coding assistant. Paths are relative to the project root. \
@@ -52,6 +52,8 @@ pub struct Session {
     agent: ureq::Agent,
     history: Vec<Value>,
     limits: Limits,
+    /// Prompts sent so far, including ones that failed.
+    prompts: usize,
 }
 
 impl Session {
@@ -69,12 +71,14 @@ impl Session {
             model,
             root,
             limits,
+            prompts: 0,
         }
     }
 
     /// Add a prompt and answer it. A turn that fails is dropped.
     pub fn send(&mut self, prompt: &str) -> Result<()> {
         let start = self.history.len();
+        self.prompts += 1;
         self.history
             .push(json!({"role": "user", "content": prompt}));
         let result = self.turn();
@@ -86,8 +90,8 @@ impl Session {
 
     /// Request messages and run their tool calls until the model is done.
     fn turn(&mut self) -> Result<()> {
-        for _ in 0..self.limits.rounds {
-            let msg = self.complete()?;
+        for round in 1..=self.limits.rounds {
+            let msg = self.complete(round)?;
             let (results, applied) = self.answer(&msg);
             self.history.push(msg);
             if applied {
@@ -103,9 +107,9 @@ impl Session {
     }
 
     /// Request the next message, offering to retry if the connection times out.
-    fn complete(&self) -> Result<Value> {
+    fn complete(&self, round: usize) -> Result<Value> {
         loop {
-            let e = match self.request() {
+            let e = match self.request(round) {
                 Ok(msg) => return Ok(msg),
                 Err(e) => e,
             };
@@ -118,7 +122,7 @@ impl Session {
         }
     }
 
-    fn request(&self) -> Result<Value> {
+    fn request(&self, round: usize) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let mut req = self.agent.post(&url);
         if !self.key.is_empty() {
@@ -131,6 +135,7 @@ impl Session {
             let id = tools::content_hash(&self.root.display().to_string());
             body["prompt_cache_key"] = json!(format!("rig-{id:016x}"));
         }
+        let started = Instant::now();
         let res: Value = match req.send_json(body) {
             Ok(r) => {
                 // Read first, so a timeout isn't reported as invalid JSON.
@@ -149,7 +154,7 @@ impl Session {
             }
             Err(ureq::Error::Transport(e)) => return Err(self.failure(&e)),
         };
-        ui::usage(&res["usage"]);
+        ui::metadata(&res["usage"], self.prompts, round, started.elapsed());
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
             return Err(anyhow!("unexpected response: {res}"));
@@ -228,7 +233,12 @@ impl Session {
                             return Ok(pairs.join("\n\n"));
                         }
                         // save has no permission prompt: the choice about the patch is it.
-                        if name != "save" && !decisions.next().unwrap_or(false) {
+                        let decision = if name == "save" {
+                            Decision::Once
+                        } else {
+                            decisions.next().unwrap_or(Decision::Deny)
+                        };
+                        if decision == Decision::Deny {
                             return Ok("Permission denied by user.".into());
                         }
                         if applied {
@@ -244,6 +254,9 @@ impl Session {
                                 })?;
                             applied = done;
                             return Ok(out);
+                        }
+                        if decision == Decision::Always {
+                            eprintln!("  always allowed: {}", ui::summary(name, &args));
                         }
                         tools::run(&self.root, name, &args, &self.limits)
                     })

@@ -43,7 +43,6 @@ rig answers the prompt from arguments, stdin or both, then exits. With neither, 
 | `-m`, `--model <NAME>` | Model to use |
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
-| `--no-color` | Disable colors and markdown rendering |
 | `--limit <KEY=VALUE>` | Change a [limit](#limits); repeat or separate with commas |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
@@ -88,7 +87,6 @@ Options are set with flags or in `./.rig.toml`, read from the directory you laun
 | `model` | Required unless `--model` is given |
 | `base_url` | Required unless `--base-url` is given |
 | `api_key` | Optional; set it if your provider needs one |
-| `no_color` | `true` disables colors and markdown rendering |
 | `[limits]` | Table of [limits](#limits) |
 
 To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file.
@@ -102,7 +100,7 @@ Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 | `search` | Regex search, with optional context lines | yes |
 | `read` | Read a file or a range of lines | yes |
 | `save` | Propose edits as a patch to apply and/or save | you choose for each patch |
-| `list_tree` | List files | no |
+| `list_tree` | List files | yes |
 | `get_url` | Fetch an `http(s)` URL | no |
 | `clarify` | Ask you a list of questions | needs no permission |
 
@@ -118,7 +116,7 @@ When a tool asks, answer:
 - `a` to always allow that tool until rig exits (where supported)
 - `N` (the default) to deny it
 
-When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
+When several calls are waiting, you can answer `y` to allow all, `p` to pick one by one, or `N` to deny all. If every waiting call is a `read`, `search` or `list_tree`, you can also answer `a` to always allow those tools. Each always-allowed call is noted in the terminal as it runs. `save` has no permission prompt; instead, you **always** choose what happens to each patch.
 
 "Always" grants are held in memory and are never written to disk.
 
@@ -141,7 +139,7 @@ Add `.patches/` to your project's `.gitignore`.
 ## Security notes
 
 - File contents and tool results you allow are sent to your API provider.
-- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always".
+- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always". Always allowing `list_tree` lets the model list file names without asking.
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
 - This is not an OS-level sandbox.
@@ -183,7 +181,9 @@ Responses are not streamed.
 
 ## Token caching
 
-Most providers cache a repeated prompt prefix automatically. rig appends to the history and only removes a failed turn, so the prefix stays the same. For `api.openai.com` it also sends a per-project `prompt_cache_key`. Token and cache counts are shown after each response, if the provider reports them.
+Most providers cache a repeated prompt prefix automatically. rig appends to the history and only removes a failed turn, so the prefix stays the same. For `api.openai.com` it also sends a per-project `prompt_cache_key`. 
+
+Each response starts with a line on stderr showing the UTC time, your prompt number, the round within that prompt, the time the request took, and token and cache counts if the provider reports them. Response text is printed as written, without colors or markdown rendering.
 
 ## Development
 

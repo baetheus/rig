@@ -366,7 +366,7 @@ fn clean_subject(subject: &str) -> String {
 }
 
 /// The UTC calendar date, given the number of days since 1970-01-01.
-fn date(days: u64) -> String {
+pub fn date(days: u64) -> String {
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;

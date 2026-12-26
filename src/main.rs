@@ -27,7 +27,6 @@ OPTIONS:
     -u, --base-url <URL>   API base URL
     -k, --api-key <KEY>    API key, if your provider needs one (visible in
                            shell history and process listings)
-        --no-color         Disable colors and markdown rendering
         --limit <KEY=VALUE>
                            Change a limit; repeat or separate with commas,
                            as in --limit rounds=80,read_lines=1000
@@ -40,7 +39,6 @@ CONFIGURATION:
         model = \"<name>\"       Required unless --model is given
         base_url = \"<url>\"     Required unless --base-url is given
         api_key = \"<key>\"      Optional
-        no_color = true        Optional
 
         [limits]               Optional; must come after the keys above
         rounds = 80
@@ -71,7 +69,7 @@ TOOLS (all file access is confined to the current directory):
     search                 Regex search with optional context lines    [rememberable]
     read                   Read a file or a range of lines             [rememberable]
     save                   Propose a patch to apply and/or save        [you choose]
-    list_tree              List files                                  [asks every time]
+    list_tree              List files                                  [rememberable]
     get_url                Fetch an http(s) URL                        [asks every time]
     clarify                Ask you a list of questions                 [no permission]
 
@@ -79,7 +77,10 @@ TOOLS (all file access is confined to the current directory):
     for rememberable tools, a (always, until rig exits).
 
     When several calls need permission, answer y to allow all of them,
-    p to pick one by one, or N to deny all. A patch is shown with the chat text,
+    p to pick one by one, or N to deny all. If all of them are rememberable,
+    a always allows their tools. Each always-allowed call is noted as it runs.
+    Each response starts with its UTC time, prompt and round numbers, elapsed
+    time and token counts. A patch is shown with the chat text,
     then you choose: a (apply), s (save patchfile), b (both) or r (reject, with
     an optional message). After a patch is applied, the program exits. rig writes
     no other files.
@@ -105,8 +106,6 @@ struct Cli {
     base_url: Option<String>,
     #[arg(short = 'k', long, value_parser = NonEmptyStringValueParser::new())]
     api_key: Option<String>,
-    #[arg(long)]
-    no_color: bool,
     #[arg(long = "limit", value_name = "KEY=VALUE", value_delimiter = ',', value_parser = parse_limit)]
     limits: Vec<(String, u64)>,
     /// The first word starts the prompt, and everything after it belongs to it.
@@ -129,7 +128,6 @@ struct Settings {
     model: Option<String>,
     base: Option<String>,
     key: Option<String>,
-    no_color: bool,
     /// Applied in order, so later entries win.
     limits: Vec<(String, u64)>,
 }
@@ -144,11 +142,6 @@ fn parse_config(text: &str) -> Result<Settings> {
             "model" => &mut settings.model,
             "base_url" => &mut settings.base,
             "api_key" => &mut settings.key,
-            "no_color" => {
-                settings.no_color = value.as_bool()
-                    .ok_or_else(|| anyhow!("{name} in {CONFIG} must be true or false"))?;
-                continue;
-            }
             "limits" => {
                 let limits = value.as_table()
                     .ok_or_else(|| anyhow!("{name} in {CONFIG} must be a table"))?;
@@ -181,21 +174,16 @@ fn merge(flags: Settings, file: Settings) -> Result<Settings> {
         model: flags.model.or(file.model),
         base: flags.base.or(file.base),
         key: flags.key.or(file.key),
-        no_color: flags.no_color || file.no_color,
         limits: file.limits.into_iter().chain(flags.limits).collect(),
     })
 }
 
 fn configure(cli: Cli) -> Result<Config> {
-    if cli.no_color {
-        ui::disable_color();
-    }
     let prompt = cli.prompt.join(" ");
     let flags = Settings {
         model: cli.model,
         base: cli.base_url,
         key: cli.api_key,
-        no_color: cli.no_color,
         limits: cli.limits,
     };
 
@@ -204,13 +192,10 @@ fn configure(cli: Cli) -> Result<Config> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
         Err(e) => return Err(anyhow!("could not read {CONFIG}: {e}")),
     };
-    let Settings { model, base, key, no_color, limits: overrides } = merge(flags, file)?;
+    let Settings { model, base, key, limits: overrides } = merge(flags, file)?;
     let mut limits = Limits::default();
     for (name, value) in overrides {
         limits.set(&name, value)?;
-    }
-    if no_color {
-        ui::disable_color();
     }
     let mut missing = Vec::new();
     if model.is_none() { missing.push("model (or --model)"); }
@@ -300,7 +285,7 @@ mod tests {
         let flags = Settings { key: Some("k".into()), ..Settings::default() };
         assert!(merge(flags, file()).is_err());
         assert!(parse_config("modle = 'a'").is_err());
-        assert!(parse_config("no_color = 'yes'").is_err());
+        assert!(parse_config("model = 1").is_err());
     }
 
     #[test]
