@@ -97,9 +97,9 @@ fn resolve(root: &Path, p: &str) -> Result<PathBuf> {
     // Keep secrets away from the model, including through symlinks.
     let secret = out.strip_prefix(root)?.components().any(|c| {
         let name = c.as_os_str().to_string_lossy().to_lowercase();
-        name == ".env" || name.starts_with(".env.")
+        name == ".rig.toml" || name == ".env" || name.starts_with(".env.")
     });
-    ensure!(!secret, ".env files are off limits");
+    ensure!(!secret, ".rig.toml and .env files are off limits");
     Ok(out)
 }
 

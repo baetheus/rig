@@ -1,5 +1,16 @@
 use serde_json::Value;
-use std::{env, fs, io::{self, BufRead, IsTerminal}};
+use std::{
+    fs,
+    io::{self, BufRead, IsTerminal},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static NO_COLOR: AtomicBool = AtomicBool::new(false);
+
+/// Turn off colors and markdown rendering.
+pub fn disable_color() {
+    NO_COLOR.store(true, Ordering::Relaxed);
+}
 
 /// Make control and text-direction characters visible, so untrusted text can't
 /// drive the terminal or hide what a patch contains.
@@ -88,7 +99,7 @@ pub fn usage(usage: &Value) {
 }
 
 fn color(tty: bool) -> bool {
-    tty && env::var_os("NO_COLOR").is_none()
+    tty && !NO_COLOR.load(Ordering::Relaxed)
 }
 
 fn paint(code: &str, text: &str) -> String {
@@ -120,7 +131,7 @@ pub fn api_error(code: u16, body: &str) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| body.trim().chars().take(500).collect());
     let hint = match code {
-        401 | 403 => "\nhint: check LLM_API_KEY",
+        401 | 403 => "\nhint: check the API key",
         404 => "\nhint: check the base URL and model name",
         429 => "\nhint: rate limited or out of credit; try again later",
         500.. => "\nhint: the provider failed; try again",

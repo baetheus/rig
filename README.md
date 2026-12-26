@@ -14,9 +14,11 @@ A minimal AI coding harness for Chat Completions APIs. Run it in a project direc
 ```sh
 cargo install --path .
 cd your/project
-export LLM_BASE_URL=...
-export LLM_API_KEY=...   # if your provider needs one
-export LLM_MODEL=...
+cat > .rig.toml <<'EOF'
+base_url = "..."
+api_key = "..."   # if your provider needs one
+model = "..."
+EOF
 rig
 ```
 
@@ -38,8 +40,10 @@ rig help                        Show help
 
 | Option | Description |
 | --- | --- |
-| `-m`, `--model <NAME>` | Model to use (overrides `LLM_MODEL`) |
-| `-u`, `--base-url <URL>` | API base URL (overrides `LLM_BASE_URL`) |
+| `-m`, `--model <NAME>` | Model to use |
+| `-u`, `--base-url <URL>` | API base URL |
+| `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
+| `--no-color` | Disable colors and markdown rendering |
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
@@ -76,23 +80,18 @@ rig -u http://localhost:11434/v1 -m <model>
 
 ## Configuration
 
-| Variable | Description |
+Options are set with flags or in `./.rig.toml`, read from the directory you launch in. Flags take priority. Environment variables and `.env` files are not read.
+
+| Key | Description |
 | --- | --- |
-| `LLM_MODEL` | Required unless `--model` is given |
-| `LLM_BASE_URL` | Required unless `--base-url` is given |
-| `LLM_API_KEY` | Optional; set it if your provider needs one |
-| `NO_COLOR` | Disables colors and markdown rendering |
+| `model` | Required unless `--model` is given |
+| `base_url` | Required unless `--base-url` is given |
+| `api_key` | Optional; set it if your provider needs one |
+| `no_color` | `true` disables colors and markdown rendering |
 
-### `.env` files
+To protect your key from untrusted projects, a `base_url` from `.rig.toml` is refused when the key comes from `--api-key`. Pass `--base-url`, or set `api_key` in the file.
 
-`LLM_*` variables are also read from `./.env`. Flags take priority, then the shell, then `.env`.
-
-```sh
-LLM_API_KEY="..."
-export LLM_MODEL=...   # `export` and comments are allowed
-```
-
-`${VAR}` references are not expanded. To protect your key from untrusted projects, a base URL from `.env` is refused when the key comes from your shell. Pass `--base-url`, or set the key and URL in the same place.
+Add `.rig.toml` to your project's `.gitignore`, since it may hold your key.
 
 ## Tools
 
@@ -140,7 +139,7 @@ Add `.patches/` to your project's `.gitignore`.
 ## Security notes
 
 - File contents and tool results you allow are sent to your API provider.
-- File tools refuse `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always".
+- File tools refuse `.rig.toml`, `.env` and `.env.*`. **Other secret files are not protected**, so take care before allowing `read` or `search` "always".
 - Check URLs before allowing `get_url`. A URL can carry data out, or point to a service on your local network. Redirects are reported, not followed.
 - `save` refuses to write inside `.git`.
 - This is not an OS-level sandbox.

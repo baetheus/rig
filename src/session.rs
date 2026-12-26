@@ -34,9 +34,12 @@ impl Error for TimedOut {}
 
 /// Whether an error, or anything that caused it, is an I/O timeout.
 fn timed_out(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |e| e.source()).any(|e| {
+    std::iter::successors(Some(error), |&e| e.source()).any(|e| {
         e.downcast_ref::<io::Error>().is_some_and(|e| {
-            matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
         })
     })
 }
@@ -71,7 +74,8 @@ impl Session {
     /// Add a prompt and answer it. A turn that fails is dropped.
     pub fn send(&mut self, prompt: &str) -> Result<()> {
         let start = self.history.len();
-        self.history.push(json!({"role": "user", "content": prompt}));
+        self.history
+            .push(json!({"role": "user", "content": prompt}));
         let result = self.turn();
         if result.is_err() {
             self.history.truncate(start);
@@ -119,7 +123,8 @@ impl Session {
         if !self.key.is_empty() {
             req = req.set("Authorization", &format!("Bearer {}", self.key));
         }
-        let mut body = json!({"model": self.model, "messages": self.history, "tools": tools::schema()});
+        let mut body =
+            json!({"model": self.model, "messages": self.history, "tools": tools::schema()});
         // Routes a project's requests to the same cache. Other providers may reject the field.
         if url.starts_with("https://api.openai.com/") {
             let id = tools::content_hash(&self.root.display().to_string());
@@ -129,11 +134,16 @@ impl Session {
             Ok(r) => {
                 // Read first, so a timeout isn't reported as invalid JSON.
                 let mut bytes = Vec::new();
-                r.into_reader().read_to_end(&mut bytes).map_err(|e| self.failure(&e))?;
+                r.into_reader()
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| self.failure(&e))?;
                 serde_json::from_slice(&bytes).context("no valid JSON from the server")?
             }
             Err(ureq::Error::Status(code, r)) => {
-                return Err(anyhow!(ui::api_error(code, &r.into_string().unwrap_or_default())));
+                return Err(anyhow!(ui::api_error(
+                    code,
+                    &r.into_string().unwrap_or_default()
+                )));
             }
             Err(ureq::Error::Transport(e)) => return Err(self.failure(&e)),
         };
@@ -147,13 +157,20 @@ impl Session {
 
     fn failure(&self, error: &(dyn Error + 'static)) -> anyhow::Error {
         let text = format!("request to {} failed: {error}", self.base);
-        if timed_out(error) { TimedOut(text).into() } else { anyhow!(text) }
+        if timed_out(error) {
+            TimedOut(text).into()
+        } else {
+            anyhow!(text)
+        }
     }
 
     /// Show a message and run its calls. Returns one result per call, and
     /// whether a patch was applied.
     fn answer(&mut self, msg: &Value) -> (Vec<Value>, bool) {
-        let calls = msg["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let calls = msg["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         // With a patch to review, hold the text so it is shown right above it.
         let mut text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
         if !calls.iter().any(|c| c["function"]["name"] == "save") {
@@ -163,61 +180,76 @@ impl Session {
         }
 
         // Reject malformed calls first, so the user is only asked about real ones.
-        let parsed: Vec<Result<(&str, Value)>> = calls.iter().map(|call| {
-            let name = call["function"]["name"].as_str().unwrap_or("");
-            if !tools::NAMES.contains(&name) {
-                return Err(anyhow!("unknown tool '{name}'"));
-            }
-            let args = call["function"]["arguments"].as_str().unwrap_or("{}");
-            Ok((name, serde_json::from_str(args)?))
-        }).collect();
+        let parsed: Vec<Result<(&str, Value)>> = calls
+            .iter()
+            .map(|call| {
+                let name = call["function"]["name"].as_str().unwrap_or("");
+                if !tools::NAMES.contains(&name) {
+                    return Err(anyhow!("unknown tool '{name}'"));
+                }
+                let args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                Ok((name, serde_json::from_str(args)?))
+            })
+            .collect();
 
         // Gather all of the user's input before anything runs.
-        let requests: Vec<(&str, String)> = parsed.iter().flatten()
+        let requests: Vec<(&str, String)> = parsed
+            .iter()
+            .flatten()
             .filter(|(name, _)| !matches!(*name, "clarify" | "save"))
             .map(|(name, args)| (*name, ui::summary(name, args)))
             .collect();
         let mut decisions = self.perms.approve(&requests).into_iter();
-        let questions: Vec<String> = parsed.iter().flatten()
+        let questions: Vec<String> = parsed
+            .iter()
+            .flatten()
             .filter(|(name, _)| *name == "clarify")
             .flat_map(|(_, args)| tools::questions(args).unwrap_or_default())
             .collect();
         let mut answers = ui::clarify(&questions).into_iter();
 
         let mut applied = false;
-        let results = calls.iter().zip(parsed).map(|(call, parsed)| {
-            let out = parsed.and_then(|(name, args)| {
-                if name == "clarify" {
-                    let pairs: Vec<String> = tools::questions(&args)?.iter()
-                        .zip(answers.by_ref())
-                        .map(|(q, a)| format!("Q: {q}\nA: {a}"))
-                        .collect();
-                    return Ok(pairs.join("\n\n"));
-                }
-                // save has no permission prompt: the choice about the patch is it.
-                if name != "save" && !decisions.next().unwrap_or(false) {
-                    return Ok("Permission denied by user.".into());
-                }
-                if applied {
-                    return Ok("Skipped: a patch was applied and rig is exiting.".into());
-                }
-                if name == "save" {
-                    let (out, done) = tools::save(&self.root, &self.model, &args, |patch| {
-                        if let Some(text) = text.take() {
-                            ui::response(text);
+        let results = calls
+            .iter()
+            .zip(parsed)
+            .map(|(call, parsed)| {
+                let out = parsed
+                    .and_then(|(name, args)| {
+                        if name == "clarify" {
+                            let pairs: Vec<String> = tools::questions(&args)?
+                                .iter()
+                                .zip(answers.by_ref())
+                                .map(|(q, a)| format!("Q: {q}\nA: {a}"))
+                                .collect();
+                            return Ok(pairs.join("\n\n"));
                         }
-                        tools::choose(patch)
-                    })?;
-                    applied = done;
-                    return Ok(out);
-                }
-                tools::run(&self.root, name, &args)
-            }).unwrap_or_else(|e| {
-                ui::error(&format!("tool failed: {e:#}"));
-                format!("error: {e:#}")
-            });
-            json!({"role": "tool", "tool_call_id": call["id"], "content": out})
-        }).collect();
+                        // save has no permission prompt: the choice about the patch is it.
+                        if name != "save" && !decisions.next().unwrap_or(false) {
+                            return Ok("Permission denied by user.".into());
+                        }
+                        if applied {
+                            return Ok("Skipped: a patch was applied and rig is exiting.".into());
+                        }
+                        if name == "save" {
+                            let (out, done) =
+                                tools::save(&self.root, &self.model, &args, |patch| {
+                                    if let Some(text) = text.take() {
+                                        ui::response(text);
+                                    }
+                                    tools::choose(patch)
+                                })?;
+                            applied = done;
+                            return Ok(out);
+                        }
+                        tools::run(&self.root, name, &args)
+                    })
+                    .unwrap_or_else(|e| {
+                        ui::error(&format!("tool failed: {e:#}"));
+                        format!("error: {e:#}")
+                    });
+                json!({"role": "tool", "tool_call_id": call["id"], "content": out})
+            })
+            .collect();
         // Still unshown if the patch couldn't be built.
         if let Some(text) = text {
             ui::response(text);

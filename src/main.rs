@@ -5,8 +5,9 @@ mod ui;
 
 use anyhow::{anyhow, Result};
 use session::Session;
-use std::{collections::HashMap, env, fs,
-          io::{self, IsTerminal, Read, Write}};
+use std::{env, fs, io::{self, IsTerminal, Read, Write}};
+
+const CONFIG: &str = ".rig.toml";
 
 const HELP: &str = "\
 rig - a minimal AI coding harness for Chat Completions APIs
@@ -22,20 +23,24 @@ COMMANDS:
     help                   Show this help
 
 OPTIONS:
-    -m, --model <NAME>     Model to use (overrides LLM_MODEL)
-    -u, --base-url <URL>   API base URL (overrides LLM_BASE_URL)
+    -m, --model <NAME>     Model to use
+    -u, --base-url <URL>   API base URL
+    -k, --api-key <KEY>    API key, if your provider needs one (visible in
+                           shell history and process listings)
+        --no-color         Disable colors and markdown rendering
     -h, --help             Show this help
     -V, --version          Show the version
 
-ENVIRONMENT:
-    LLM_MODEL              Required unless --model is given
-    LLM_BASE_URL           Required unless --base-url is given
-    LLM_API_KEY            Optional; set it if your provider needs one
-    NO_COLOR               Disable colors and markdown rendering
+CONFIGURATION:
+    Options are also read from ./.rig.toml if it exists. Flags win.
 
-    LLM_* variables are also read from ./.env if it exists. Flags win,
-    then the shell, then .env. A base URL from .env is refused when the API
-    key comes from the shell. Tools cannot access .env files.
+        model = \"<name>\"       Required unless --model is given
+        base_url = \"<url>\"     Required unless --base-url is given
+        api_key = \"<key>\"      Optional
+        no_color = true        Optional
+
+    A base_url from .rig.toml is refused when the API key comes from
+    --api-key. Tools cannot access .rig.toml or .env files.
 
 INTERACTIVE COMMANDS:
     /help                  Show this help
@@ -64,39 +69,58 @@ EXAMPLES:
     rig chat \"What is the temperature in Spain?\"
     echo \"What is the temperature in Spain?\" | rig chat
     cat src/main.rs | rig chat explain this file
-    LLM_BASE_URL=<url> LLM_API_KEY=<key> LLM_MODEL=<name> rig
+    rig -u <url> -k <key> -m <name>
     rig -u http://localhost:11434/v1 -m <name>
 ";
 
 struct Config { base: String, key: String, model: String, chat: bool, prompt: String }
 
-/// KEY=value lines, optionally quoted or prefixed with `export`. No ${VAR}
-/// expansion: a project file must not be able to read your shell's secrets.
-fn parse_env(text: &str) -> HashMap<String, String> {
-    text.lines().filter_map(|line| {
-        let line = line.trim();
-        if line.starts_with('#') { return None; }
-        let (key, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
-        let value = value.trim();
-        let quoted = ['"', '\''].into_iter()
-            .find_map(|q| value.strip_prefix(q)?.split_once(q).map(|(inner, _)| inner));
-        let value = quoted.unwrap_or_else(|| value.split(" #").next().unwrap_or("").trim_end());
-        Some((key.trim().to_string(), value.to_string()))
-    }).collect()
+/// Options from either the flags or the config file.
+#[derive(Default)]
+struct Settings { model: Option<String>, base: Option<String>, key: Option<String>, no_color: bool }
+
+fn parse_config(text: &str) -> Result<Settings> {
+    // Only the message: the full error quotes the line, which may hold the key.
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|e| anyhow!("invalid {CONFIG}: {}", e.message()))?;
+    let mut settings = Settings::default();
+    for (name, value) in table {
+        let slot = match name.as_str() {
+            "model" => &mut settings.model,
+            "base_url" => &mut settings.base,
+            "api_key" => &mut settings.key,
+            "no_color" => {
+                settings.no_color = value.as_bool()
+                    .ok_or_else(|| anyhow!("{name} in {CONFIG} must be true or false"))?;
+                continue;
+            }
+            _ => return Err(anyhow!("unknown key '{name}' in {CONFIG}")),
+        };
+        let text = value.as_str()
+            .ok_or_else(|| anyhow!("{name} in {CONFIG} must be a string"))?;
+        *slot = Some(text.to_string()).filter(|v| !v.trim().is_empty());
+    }
+    Ok(settings)
+}
+
+/// Flags take priority over the config file.
+fn merge(flags: Settings, file: Settings) -> Result<Settings> {
+    // An untrusted project must not be able to send your key elsewhere.
+    if flags.key.is_some() && flags.base.is_none() && file.base.is_some() {
+        return Err(anyhow!("{CONFIG} sets base_url but the API key is from --api-key; \
+            pass --base-url, or set api_key in {CONFIG}"));
+    }
+    Ok(Settings {
+        model: flags.model.or(file.model),
+        base: flags.base.or(file.base),
+        key: flags.key.or(file.key),
+        no_color: flags.no_color || file.no_color,
+    })
 }
 
 /// Returns None when the arguments only asked for information.
 fn configure(args: &[String]) -> Result<Option<Config>> {
-    // .env is read into a map, never into the process environment.
-    let dotenv = match fs::read_to_string(".env") {
-        Ok(text) => parse_env(&text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
-        Err(e) => return Err(anyhow!("could not read .env: {e}")),
-    };
-    let shell = |name: &str| env::var(name).ok().filter(|v| !v.trim().is_empty());
-    let file = |name: &str| dotenv.get(name).cloned().filter(|v| !v.trim().is_empty());
-    let var = |name: &str| shell(name).or_else(|| file(name));
-    let (mut model, mut base) = (None, None);
+    let mut flags = Settings::default();
     let (mut chat, mut words) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -107,6 +131,11 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
             break;
         }
         if arg == "chat" && !chat { chat = true; continue; }
+        if arg == "--no-color" {
+            flags.no_color = true;
+            ui::disable_color();
+            continue;
+        }
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (arg.as_str(), None),
@@ -114,8 +143,9 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
         let slot = match flag {
             "help" | "-h" | "--help" => { print!("{HELP}"); return Ok(None); }
             "-V" | "--version" => { println!("rig {}", env!("CARGO_PKG_VERSION")); return Ok(None); }
-            "-m" | "--model" => &mut model,
-            "-u" | "--base-url" => &mut base,
+            "-m" | "--model" => &mut flags.model,
+            "-u" | "--base-url" => &mut flags.base,
+            "-k" | "--api-key" => &mut flags.key,
             _ => return Err(anyhow!("unknown argument '{arg}'")),
         };
         *slot = Some(inline.or_else(|| it.next().cloned())
@@ -123,21 +153,20 @@ fn configure(args: &[String]) -> Result<Option<Config>> {
             .ok_or_else(|| anyhow!("{flag} needs a value"))?);
     }
 
-    // An untrusted project must not be able to send your shell's key elsewhere.
-    if base.is_none() && shell("LLM_BASE_URL").is_none()
-        && file("LLM_BASE_URL").is_some() && shell("LLM_API_KEY").is_some()
-    {
-        return Err(anyhow!(".env sets LLM_BASE_URL but LLM_API_KEY is from your shell; \
-            pass --base-url, or set both in the same place"));
+    let file = match fs::read_to_string(CONFIG) {
+        Ok(text) => parse_config(&text)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => return Err(anyhow!("could not read {CONFIG}: {e}")),
+    };
+    let Settings { model, base, key, no_color } = merge(flags, file)?;
+    if no_color {
+        ui::disable_color();
     }
-    let base = base.or_else(|| var("LLM_BASE_URL"));
-    let model = model.or_else(|| var("LLM_MODEL"));
-    let key = var("LLM_API_KEY");
     let mut missing = Vec::new();
-    if model.is_none() { missing.push("LLM_MODEL (or --model)"); }
-    if base.is_none() { missing.push("LLM_BASE_URL (or --base-url)"); }
+    if model.is_none() { missing.push("model (or --model)"); }
+    if base.is_none() { missing.push("base_url (or --base-url)"); }
     if !missing.is_empty() {
-        return Err(anyhow!("missing required environment: {}", missing.join(", ")));
+        return Err(anyhow!("missing required options: {}", missing.join(", ")));
     }
     Ok(Some(Config {
         base: base.unwrap_or_default(),
@@ -208,4 +237,22 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_win_and_keys_stay_put() {
+        let file = || parse_config("model = 'a'\nbase_url = 'b'\napi_key = 'c'").unwrap();
+        let flags = Settings { model: Some("m".into()), ..Settings::default() };
+        let merged = merge(flags, file()).unwrap();
+        assert_eq!(merged.model.as_deref(), Some("m"));
+        assert_eq!(merged.key.as_deref(), Some("c"));
+        let flags = Settings { key: Some("k".into()), ..Settings::default() };
+        assert!(merge(flags, file()).is_err());
+        assert!(parse_config("modle = 'a'").is_err());
+        assert!(parse_config("no_color = 'yes'").is_err());
+    }
 }
