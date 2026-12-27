@@ -163,12 +163,6 @@ pub fn group(items: &[String], one: &str, many: &str) {
     }
 }
 
-/// Ask the questions one at a time, then allow changes before the answers are
-/// submitted.
-pub fn ask(questions: &[String]) -> Vec<String> {
-    ask_with(questions, read_answer)
-}
-
 fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) -> Vec<String> {
     if questions.is_empty() {
         return Vec::new();
