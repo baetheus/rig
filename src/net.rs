@@ -1,8 +1,49 @@
 //! Which URLs point at this machine or the local network. Names are not looked
 //! up, since a lookup before approval could itself carry data out.
 
-use std::net::{IpAddr, Ipv4Addr};
-use ureq::http::Uri;
+use std::{
+    io::{self, Read},
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
+use ureq::{http::Uri, Agent};
+
+/// HTTP timeouts, depending on whether a response is streamed or bounded.
+#[derive(Clone, Copy, Default)]
+pub struct Timeouts {
+    pub connect: Option<Duration>,
+    pub response: Option<Duration>,
+    pub global: Option<Duration>,
+}
+
+/// Build an agent that ignores proxy environment variables and never redirects.
+pub fn agent(timeouts: Timeouts, status_as_error: bool) -> Agent {
+    Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(status_as_error)
+        .timeout_connect(timeouts.connect)
+        .timeout_per_read(timeouts.response)
+        .timeout_global(timeouts.global)
+        .build()
+        .into()
+}
+
+/// Read at most limit + 1 bytes, leaving overflow detection to the caller.
+pub fn read_capped(reader: impl Read, limit: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    reader.take(cap).read_to_end(out)?;
+    Ok(())
+}
+
+/// Only the official OpenAI HTTPS endpoint receives its provider-specific key.
+pub fn is_openai(url: &str) -> bool {
+    url.parse::<Uri>().is_ok_and(|uri| {
+        uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            && uri.host().is_some_and(|h| h.eq_ignore_ascii_case("api.openai.com"))
+            && uri.port_u16().is_none_or(|port| port == 443)
+    })
+}
 
 fn host(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok()?;
@@ -93,5 +134,30 @@ mod tests {
         assert!(is_loopback("http://LOCALHOST:11434/v1"));
         assert!(!is_loopback("http://192.168.1.1"));
         assert!(!is_loopback("http://localhost.example.com"));
+    }
+
+    #[test]
+    fn capped_reads_include_one_overflow_byte() {
+        let mut out = Vec::new();
+        read_capped(&b"abcdef"[..], 3, &mut out).unwrap();
+        assert_eq!(out, b"abcd");
+    }
+
+    #[test]
+    fn openai_cache_keys_use_only_the_official_endpoint() {
+        for url in [
+            "https://api.openai.com/v1/chat/completions",
+            "https://API.OPENAI.COM:443/v1/chat/completions",
+        ] {
+            assert!(is_openai(url), "{url}");
+        }
+        for url in [
+            "http://api.openai.com/v1/chat/completions",
+            "https://api.openai.com:444/v1/chat/completions",
+            "https://api.openai.com.example.com/v1/chat/completions",
+            "https://example.com/https://api.openai.com/",
+        ] {
+            assert!(!is_openai(url), "{url}");
+        }
     }
 }

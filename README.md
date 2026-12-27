@@ -71,6 +71,9 @@ arguments or stdin.
   patch goes to stdout.
 - Failed requests are not retried, and reaching the `rounds` limit is an error.
 
+In either mode, commentary accompanying tool calls goes to stderr; stdout is
+reserved for the final answer or patch.
+
 The system prompt is the same as in interactive mode, followed by a note on
 these limitations. Set `unattended_prompt` in a [config file](#configuration) to
 replace the note.
@@ -129,7 +132,7 @@ rounds = 40                  # tool-calling rounds before asking to continue
 output_bytes = 40000         # output per search, read, list_tree or get_url
 read_lines = 400             # lines per read
 read_line_chars = 500        # characters per line in read
-read_file_bytes = 5000000    # read refuses files of this size or larger
+read_file_bytes = 5000000    # read and save refuse files of this size or larger
 list_entries = 1000          # entries per list_tree
 search_context_lines = 20    # lines before or after each search match
 search_line_chars = 300      # characters per line in search
@@ -267,15 +270,15 @@ cargo fmt
 
 | File | Contents |
 | --- | --- |
-| `src/main.rs` | Startup and the prompt |
-| `src/config/` | Flags, variables, the config file, limits and help |
-| `src/session/` | The conversation and tool call handling |
+| `src/main.rs` | Startup, the prompt and non-stable content hashing |
+| `src/config/` | Flags, variables, the config file, limits and help (`help.rs`) |
+| `src/session.rs` | The conversation and tool call handling |
 | `src/api.rs` | API requests and retries |
 | `src/perms.rs` | Which calls are allowed |
 | `src/tools/mod.rs` | The tool registry and tools |
 | `src/tools/save.rs` | Planning, rendering, applying and saving patches |
 | `src/paths.rs` | Path confinement and hidden files: the security boundary |
-| `src/net.rs` | Recognizing local URLs |
+| `src/net.rs` | Shared HTTP agents, bounded reads and URL checks |
 | `src/ui.rs` | Output and prompts |
 
 The flow is `main` → `config::load` → `Session::send` → `Api::request` and
@@ -284,8 +287,9 @@ The flow is `main` → `config::load` → `Session::send` → `Api::request` and
 ### Adding a tool
 
 1. In `src/tools/`, write an arguments struct with `deny_unknown_fields`, a schema
-   function and its `Call` implementation.
-2. Add an entry to `TOOLS`. Permissions and help follow from it.
+   function and its methods.
+2. Add a `Call` variant and dispatch entries, then an entry to `TOOLS`. Permissions
+   and help follow from the registry.
 3. Add a row to the [tools table](#tools); a test checks for it.
 
 

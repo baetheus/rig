@@ -1,5 +1,5 @@
 //! The tool registry and the tools. To add a tool, write its arguments struct,
-//! schema and `Call` implementation, then add it to `TOOLS`.
+//! schema and methods, then add it to `Call` and `TOOLS`.
 
 mod save;
 
@@ -12,14 +12,11 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    fs,
-    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
-    io::{self, Read},
+    fs, io,
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 /// How a tool's calls are permitted.
@@ -54,7 +51,6 @@ pub struct Tool {
     /// Whether it is offered in unattended mode.
     unattended: bool,
     schema: fn() -> Schema,
-    parse: fn(Value) -> Result<Box<dyn Call>>,
 }
 
 pub const TOOLS: &[Tool] = &[
@@ -64,7 +60,6 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Once,
         unattended: true,
         schema: search_schema,
-        parse: parse::<Search>,
     },
     Tool {
         name: "list_tree",
@@ -72,7 +67,6 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Once,
         unattended: true,
         schema: list_tree_schema,
-        parse: parse::<ListTree>,
     },
     Tool {
         name: "read",
@@ -80,7 +74,6 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Once,
         unattended: true,
         schema: read_schema,
-        parse: parse::<ReadFile>,
     },
     Tool {
         name: "get_url",
@@ -88,7 +81,6 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Always,
         unattended: false,
         schema: get_url_schema,
-        parse: parse::<GetUrl>,
     },
     Tool {
         name: "ask",
@@ -96,7 +88,6 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Free,
         unattended: false,
         schema: ask_schema,
-        parse: parse::<Ask>,
     },
     Tool {
         name: "save",
@@ -104,40 +95,84 @@ pub const TOOLS: &[Tool] = &[
         gate: Gate::Free,
         unattended: true,
         schema: save::schema,
-        parse: parse::<save::Save>,
     },
 ];
 
-/// The parsed arguments of one call.
-trait Call {
-    /// Refuse a bad call before the user is asked about it.
-    fn check(&self, _: &Limits) -> Result<()> {
-        Ok(())
-    }
-    /// The search pattern, if any, and path that a lasting yes covers.
-    fn target(&self) -> Option<(Option<&str>, &str)> {
-        None
-    }
-    /// The arguments on one line, for approval prompts. {:?} escapes newlines
-    /// and control characters, so arguments can't forge extra lines.
-    fn summary(&self) -> String {
-        String::new()
-    }
-    fn questions(&self) -> &[String] {
-        &[]
-    }
-    fn run(&self, env: &mut Env) -> Result<Reply>;
+/// Concrete dispatch avoids allocation and vtable lookup for every call.
+enum Call {
+    Search(Search),
+    ListTree(ListTree),
+    Read(ReadFile),
+    GetUrl(GetUrl),
+    Ask(Ask),
+    Save(save::Save),
 }
 
-fn parse<T: Call + DeserializeOwned + 'static>(args: Value) -> Result<Box<dyn Call>> {
-    let call: T = serde_json::from_value(args).context("invalid arguments")?;
-    Ok(Box::new(call))
+impl Call {
+    fn parse(tool: &Tool, args: Value) -> Result<Self> {
+        Ok(match tool.name {
+            "search" => Self::Search(serde_json::from_value(args).context("invalid arguments")?),
+            "list_tree" => {
+                Self::ListTree(serde_json::from_value(args).context("invalid arguments")?)
+            }
+            "read" => Self::Read(serde_json::from_value(args).context("invalid arguments")?),
+            "get_url" => Self::GetUrl(serde_json::from_value(args).context("invalid arguments")?),
+            "ask" => Self::Ask(serde_json::from_value(args).context("invalid arguments")?),
+            "save" => Self::Save(serde_json::from_value(args).context("invalid arguments")?),
+            _ => unreachable!("tool registry and dispatch disagree"),
+        })
+    }
+
+    fn check(&self, limits: &Limits) -> Result<()> {
+        match self {
+            Self::GetUrl(call) => call.check(limits),
+            Self::Ask(call) => call.check(limits),
+            _ => Ok(()),
+        }
+    }
+
+    fn target(&self) -> Option<(Option<&str>, &str)> {
+        match self {
+            Self::Search(call) => call.target(),
+            Self::ListTree(call) => call.target(),
+            Self::Read(call) => call.target(),
+            _ => None,
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            Self::Search(call) => call.summary(),
+            Self::ListTree(call) => call.summary(),
+            Self::Read(call) => call.summary(),
+            Self::GetUrl(call) => call.summary(),
+            Self::Ask(_) | Self::Save(_) => String::new(),
+        }
+    }
+
+    fn questions(&self) -> &[String] {
+        match self {
+            Self::Ask(call) => call.questions(),
+            _ => &[],
+        }
+    }
+
+    fn run(&self, env: &mut Env) -> Result<Reply> {
+        match self {
+            Self::Search(call) => call.run(env),
+            Self::ListTree(call) => call.run(env),
+            Self::Read(call) => call.run(env),
+            Self::GetUrl(call) => call.run(env),
+            Self::Ask(call) => call.run(env),
+            Self::Save(call) => call.run(env),
+        }
+    }
 }
 
 /// A call to a known tool with valid arguments.
 pub struct Parsed {
     pub tool: &'static Tool,
-    call: Box<dyn Call>,
+    call: Call,
 }
 
 impl Parsed {
@@ -146,7 +181,7 @@ impl Parsed {
             .iter()
             .find(|t| t.name == name && (t.unattended || !unattended))
             .with_context(|| format!("unknown tool '{name}'"))?;
-        let call = (tool.parse)(serde_json::from_str(arguments)?)?;
+        let call = Call::parse(tool, serde_json::from_str(arguments)?)?;
         call.check(limits)?;
         Ok(Self { tool, call })
     }
@@ -198,6 +233,8 @@ pub struct Env<'a> {
     pub hidden: &'a Hidden,
     pub model: &'a str,
     pub limits: &'a Limits,
+    /// Shared by all URL fetches in this session.
+    pub agent: &'a ureq::Agent,
     /// The user's answers to all `ask` questions, in order.
     pub answers: &'a mut dyn Iterator<Item = String>,
     /// Asks what to do with a proposed patch.
@@ -219,6 +256,10 @@ fn count_type() -> Value {
     json!({"type": "integer", "minimum": 0})
 }
 
+fn dot() -> String {
+    ".".into()
+}
+
 fn cap(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut i = max;
@@ -229,11 +270,6 @@ fn cap(mut s: String, max: usize) -> String {
         s.push_str("\n[truncated]");
     }
     s
-}
-
-/// Names patchfiles and cache keys. It is not a security measure.
-pub fn content_hash(text: &str) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,15 +289,10 @@ fn search_schema() -> Schema {
 #[serde(deny_unknown_fields)]
 struct Search {
     pattern: String,
-    path: Option<String>,
+    #[serde(default = "dot")]
+    path: String,
     before: Option<u64>,
     after: Option<u64>,
-}
-
-impl Search {
-    fn path(&self) -> &str {
-        self.path.as_deref().unwrap_or(".")
-    }
 }
 
 struct Hits<'a> {
@@ -296,13 +327,13 @@ impl Sink for Hits<'_> {
     }
 }
 
-impl Call for Search {
+impl Search {
     fn target(&self) -> Option<(Option<&str>, &str)> {
-        Some((Some(&self.pattern), self.path()))
+        Some((Some(&self.pattern), &self.path))
     }
 
     fn summary(&self) -> String {
-        let mut s = format!("{:?} in {:?}", self.pattern, self.path());
+        let mut s = format!("{:?} in {:?}", self.pattern, self.path);
         if let Some(n) = self.before {
             s += &format!(" -B{n}");
         }
@@ -325,7 +356,7 @@ impl Call for Search {
             .binary_detection(BinaryDetection::quit(0))
             .build();
         let mut out = String::new();
-        let dir = locate(env.root, env.hidden, self.path())?;
+        let dir = locate(env.root, env.hidden, &self.path)?;
         for e in dir
             .iter()
             .flat_map(|d| walk(env.root, env.hidden, d))
@@ -366,27 +397,22 @@ fn list_tree_schema() -> Schema {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListTree {
-    path: Option<String>,
+    #[serde(default = "dot")]
+    path: String,
 }
 
 impl ListTree {
-    fn path(&self) -> &str {
-        self.path.as_deref().unwrap_or(".")
-    }
-}
-
-impl Call for ListTree {
     fn target(&self) -> Option<(Option<&str>, &str)> {
-        Some((None, self.path()))
+        Some((None, &self.path))
     }
 
     fn summary(&self) -> String {
-        format!("{:?}", self.path())
+        format!("{:?}", self.path)
     }
 
     fn run(&self, env: &mut Env) -> Result<Reply> {
         // Leave out the directory itself, but not a file that was asked for.
-        let dir = locate(env.root, env.hidden, self.path())?;
+        let dir = locate(env.root, env.hidden, &self.path)?;
         let mut items = dir
             .iter()
             .flat_map(|d| walk(env.root, env.hidden, d))
@@ -432,7 +458,7 @@ struct ReadFile {
     end: Option<u64>,
 }
 
-impl Call for ReadFile {
+impl ReadFile {
     fn target(&self) -> Option<(Option<&str>, &str)> {
         Some((None, &self.path))
     }
@@ -457,8 +483,10 @@ impl Call for ReadFile {
         );
         let text = fs::read_to_string(path)?;
         let total = text.lines().count();
-        let start = self.start.unwrap_or(1).max(1) as usize;
-        let end = (self.end.map_or(total, |e| e as usize))
+        let start = usize::try_from(self.start.unwrap_or(1).max(1)).unwrap_or(usize::MAX);
+        let end = (self
+            .end
+            .map_or(total, |e| usize::try_from(e).unwrap_or(usize::MAX)))
             .min(total)
             .min(start.saturating_add(limits.read_lines - 1));
         if start > end {
@@ -501,10 +529,11 @@ struct GetUrl {
     url: String,
 }
 
-impl Call for GetUrl {
+impl GetUrl {
     fn check(&self, _: &Limits) -> Result<()> {
         ensure!(
-            self.url.starts_with("http://") || self.url.starts_with("https://"),
+            self.url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || self.url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")),
             "http(s) only"
         );
         Ok(())
@@ -522,24 +551,14 @@ impl Call for GetUrl {
     fn run(&self, env: &mut Env) -> Result<Reply> {
         let limits = env.limits;
         // No redirects: the user approved this URL, not wherever it points.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            // Environment variables are not read.
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(limits.url_timeout_secs as u64)))
-            .build()
-            .into();
-        let mut res = agent.get(&self.url).call()?;
+        let mut res = env.agent.get(&self.url).call()?;
         if res.status().is_redirection() {
             let location = res.headers().get("location").and_then(|v| v.to_str().ok());
             let out = format!("redirect to {}", location.unwrap_or("?"));
             return Ok((out, false));
         }
         let mut buf = Vec::new();
-        res.body_mut()
-            .as_reader()
-            .take(limits.output_bytes as u64 + 1)
-            .read_to_end(&mut buf)?;
+        net::read_capped(res.body_mut().as_reader(), limits.output_bytes, &mut buf)?;
         let out = cap(
             String::from_utf8_lossy(&buf).into_owned(),
             limits.output_bytes,
@@ -566,7 +585,7 @@ struct Ask {
     questions: Vec<String>,
 }
 
-impl Call for Ask {
+impl Ask {
     fn check(&self, limits: &Limits) -> Result<()> {
         let max = limits.questions;
         ensure!(
@@ -595,6 +614,7 @@ impl Call for Ask {
 #[cfg(test)]
 pub mod testing {
     use super::*;
+    use std::time::Duration;
 
     /// A directory holding these files. It is removed when the guard drops.
     pub fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
@@ -617,11 +637,19 @@ pub mod testing {
         mut choose: impl FnMut(&str) -> Choice,
     ) -> Result<Reply> {
         let mut answers = std::iter::empty();
+        let agent = net::agent(
+            net::Timeouts {
+                global: Some(Duration::from_secs(limits.url_timeout_secs as u64)),
+                ..net::Timeouts::default()
+            },
+            true,
+        );
         let mut env = Env {
             root,
             hidden,
             model: "m",
             limits,
+            agent: &agent,
             answers: &mut answers,
             choose: &mut choose,
         };
@@ -682,83 +710,13 @@ mod tests {
             let parsed = Parsed::new(name, args, false, &limits);
             assert!(parsed.is_err(), "{name} {args}");
         }
+        assert!(Parsed::new(
+            "get_url",
+            r#"{"url":"HTTPS://example.com"}"#,
+            false,
+            &limits,
+        )
+        .is_ok());
     }
 
-    #[test]
-    fn hidden_files_seem_absent() {
-        let (_tmp, root) = project(&[
-            ("open", "x\n"),
-            ("key.PEM", "x\n"),
-            ("private/f", "x\n"),
-            ("a.pem", "x\n"),
-        ]);
-        std::os::unix::fs::symlink("key.PEM", root.join("link")).unwrap();
-        let patterns = ["./private/", "!a.pem"].map(String::from);
-        let hidden = Hidden::new(&patterns).unwrap();
-        let limits = Limits::default();
-        let run = |name: &str, args: Value| output(&root, &hidden, &limits, name, args);
-        assert_eq!(run("list_tree", json!({})).unwrap(), "a.pem\nopen\n");
-        let found = run("search", json!({"pattern": "x"})).unwrap();
-        assert_eq!(found, "a.pem:1:x\nopen:1:x\n");
-        let missing = run("read", json!({"path": "missing"}));
-        for path in ["key.PEM", "link", "private", "private/f", "private/none"] {
-            assert_eq!(run("read", json!({"path": path})), missing, "{path}");
-            let listed = run("list_tree", json!({"path": path})).unwrap();
-            assert_eq!(listed, "", "{path}");
-            let found = run("search", json!({"path": path, "pattern": "x"})).unwrap();
-            assert_eq!(found, "no matches", "{path}");
-        }
-    }
-
-    #[test]
-    fn secrets_are_hidden_by_default() {
-        let secrets = [
-            ".git/config",
-            ".netrc",
-            ".envrc",
-            ".ssh/config",
-            ".aws/credentials",
-            "server.key",
-            "id_ed25519",
-            "main.tfstate",
-        ];
-        let files = secrets.map(|name| (name, "x\n"));
-        let (_tmp, root) = project(&files);
-        let (hidden, limits) = (Hidden::default(), Limits::default());
-        for path in secrets {
-            let out = output(&root, &hidden, &limits, "read", json!({"path": path}));
-            assert!(out.is_err(), "{path}");
-        }
-    }
-
-    #[test]
-    fn config_files_cannot_be_shown() {
-        let (_tmp, root) = project(&[
-            ("open", "x\n"),
-            ("real.toml", "x\n"),
-            ("sub/my.toml", "x\n"),
-        ]);
-        std::os::unix::fs::symlink("real.toml", root.join(".rig.toml")).unwrap();
-        std::os::unix::fs::symlink("sub/my.toml", root.join("link")).unwrap();
-        fs::hard_link(root.join("sub/my.toml"), root.join("hard")).unwrap();
-        let patterns = ["!.rig.toml", "!real.toml", "!my.toml"].map(String::from);
-        let mut hidden = Hidden::new(&patterns).unwrap();
-        hidden.hide_config("sub/my.toml".into());
-        for path in [
-            ".rig.toml",
-            "sub/.RIG.toml",
-            "real.toml",
-            "sub/my.toml",
-            "link",
-            "hard",
-        ] {
-            assert!(locate(&root, &hidden, path).unwrap().is_none(), "{path}");
-        }
-        let found: Vec<_> = walk(&root, &hidden, &root)
-            .flatten()
-            .filter(|e| !e.path().is_dir())
-            .map(|e| relative(&root, e.path()))
-            .collect();
-        assert_eq!(found, ["open"]);
-    }
 }

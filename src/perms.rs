@@ -7,31 +7,31 @@ use std::{collections::BTreeSet, path::PathBuf};
 /// What a yes covers: a tool, its search pattern if any, and its path.
 type Target = (&'static str, Option<String>, PathBuf);
 
+fn report(calls: &[&Parsed], allowed: &[bool], denied_one: &str, denied_many: &str) {
+    let lines = |wanted: bool| -> Vec<String> {
+        calls
+            .iter()
+            .zip(allowed)
+            .filter(|&(_, &a)| a == wanted)
+            .map(|(call, _)| call.summary())
+            .collect()
+    };
+    ui::group(
+        &lines(true),
+        "tool call already has permission",
+        "tool calls already have permission",
+    );
+    ui::group(&lines(false), denied_one, denied_many);
+}
+
 /// Decide without asking: reading the project is allowed, and nothing else.
 pub fn unattended(calls: &[&Parsed]) -> Vec<bool> {
     let allowed: Vec<bool> = calls
         .iter()
         .map(|call| call.tool.gate == Gate::Once)
         .collect();
-    let lines = |wanted: bool| -> Vec<String> {
-        calls
-            .iter()
-            .zip(&allowed)
-            .filter(|&(_, &a)| a == wanted)
-            .map(|(call, _)| call.summary())
-            .collect()
-    };
-    permitted_group(&lines(true));
-    ui::group(&lines(false), "tool call denied", "tool calls denied");
+    report(calls, &allowed, "tool call denied", "tool calls denied");
     allowed
-}
-
-fn permitted_group(lines: &[String]) {
-    ui::group(
-        lines,
-        "tool call already has permission",
-        "tool calls already have permission",
-    );
 }
 
 /// Targets that are allowed until rig exits. Nothing is stored on disk.
@@ -54,13 +54,10 @@ impl Perms {
         let targets: Vec<Option<Target>> = calls.iter().map(|call| call.target()).collect();
         let line = |i: usize| calls[i].summary();
         let mut allowed: Vec<bool> = targets.iter().map(|t| self.covers(t)).collect();
-        let (permitted, pending): (Vec<usize>, Vec<usize>) =
-            (0..calls.len()).partition(|&i| allowed[i]);
-        let lines =
-            |indices: &[usize]| -> Vec<String> { indices.iter().map(|&i| line(i)).collect() };
-        permitted_group(&lines(&permitted));
-        ui::group(
-            &lines(&pending),
+        let pending: Vec<usize> = (0..calls.len()).filter(|&i| !allowed[i]).collect();
+        report(
+            calls,
+            &allowed,
             "tool call needs permission",
             "tool calls need permission",
         );
@@ -87,7 +84,7 @@ impl Perms {
             }
             // A single call was just listed.
             if pending.len() > 1 {
-                eprintln!("\n[{}/{}] {}", n + 1, pending.len(), line(i));
+                ui::progress(n + 1, pending.len(), &line(i));
             }
             if choice("Allow? [y/N]: ") == "y" {
                 allowed[i] = true;

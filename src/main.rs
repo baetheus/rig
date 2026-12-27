@@ -11,8 +11,14 @@ use anyhow::Result;
 use session::Session;
 use std::{
     env,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::{self, IsTerminal, Read},
 };
+
+/// Names patchfiles and cache keys. Stability across releases is not required.
+fn content_hash(text: &str) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+}
 
 fn main() -> Result<()> {
     // Fails only if a provider is already installed, and nothing else installs one.
@@ -27,7 +33,7 @@ fn main() -> Result<()> {
         Ok(loaded) => loaded,
         Err(e) => {
             ui::error(&e.to_string());
-            eprintln!("\n{}", config::help());
+            ui::status("Run 'rig --help' for usage.");
             std::process::exit(2);
         }
     };
@@ -35,18 +41,25 @@ fn main() -> Result<()> {
     let mut api = api::Api::new(&config, &root);
     let mut session = Session::new(config, root);
 
+    // Trim the CLI portion, but preserve piped source or diff text byte-for-byte.
+    prompt = prompt.trim().to_string();
     if piped {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
-        prompt = format!("{prompt}\n\n{input}");
+        if !prompt.is_empty() && !input.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&input);
     }
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
+    if prompt.trim().is_empty() {
         ui::error("empty prompt");
         std::process::exit(2);
     }
-    let model = |history: &[_], round| api.request(history, round);
-    if let Err(e) = session.send(prompt, &mut ui::Terminal, model) {
+    let mut terminal = ui::Terminal::new();
+    let model = |history: &[_], round, user: &mut dyn ui::User| {
+        api.request(history, round, user)
+    };
+    if let Err(e) = session.send(&prompt, &mut terminal, model) {
         ui::error(&format!("{e:#}"));
         std::process::exit(1);
     }

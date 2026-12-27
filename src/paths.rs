@@ -126,8 +126,11 @@ impl Hidden {
 pub fn locate(root: &Path, hidden: &Hidden, p: &str) -> Result<Option<PathBuf>> {
     let p = Path::new(p);
     ensure!(
-        !p.components().any(|c| c == Component::ParentDir),
-        "'..' is not allowed"
+        !p.components().any(|c| matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )),
+        "absolute paths and '..' are not allowed"
     );
     let full = root.join(p);
     // Checked first, so that no other error gives away what is there.
@@ -172,4 +175,103 @@ pub fn walk(root: &Path, hidden: &Hidden, dir: &Path) -> Walk {
         })
         .sort_by_file_path(|a, b| a.cmp(b))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::testing::project;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn hidden_files_seem_absent() {
+        let (_tmp, root) = project(&[
+            ("open", "x\n"),
+            ("key.PEM", "x\n"),
+            ("private/f", "x\n"),
+            ("a.pem", "x\n"),
+        ]);
+        symlink("key.PEM", root.join("link")).unwrap();
+        let patterns = ["./private/", "!a.pem"].map(String::from);
+        let hidden = Hidden::new(&patterns).unwrap();
+        for path in ["key.PEM", "link", "private", "private/f", "private/none"] {
+            assert!(locate(&root, &hidden, path).unwrap().is_none(), "{path}");
+            assert!(resolve(&root, &hidden, path).is_err(), "{path}");
+        }
+        let found: Vec<_> = walk(&root, &hidden, &root)
+            .flatten()
+            .filter(|e| !e.path().is_dir())
+            .map(|e| relative(&root, e.path()))
+            .collect();
+        assert_eq!(found, ["a.pem", "open"]);
+    }
+
+    #[test]
+    fn secrets_are_hidden_by_default() {
+        let secrets = [
+            ".git/config",
+            ".netrc",
+            ".envrc",
+            ".ssh/config",
+            ".aws/credentials",
+            "server.key",
+            "id_ed25519",
+            "main.tfstate",
+        ];
+        let files = secrets.map(|name| (name, "x\n"));
+        let (_tmp, root) = project(&files);
+        let hidden = Hidden::default();
+        for path in secrets {
+            assert!(locate(&root, &hidden, path).unwrap().is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn config_files_cannot_be_shown() {
+        let (_tmp, root) = project(&[
+            ("open", "x\n"),
+            ("real.toml", "x\n"),
+            ("sub/my.toml", "x\n"),
+        ]);
+        symlink("real.toml", root.join(".rig.toml")).unwrap();
+        symlink("sub/my.toml", root.join("link")).unwrap();
+        fs::hard_link(root.join("sub/my.toml"), root.join("hard")).unwrap();
+        let patterns = ["!.rig.toml", "!real.toml", "!my.toml"].map(String::from);
+        let mut hidden = Hidden::new(&patterns).unwrap();
+        hidden.hide_config("sub/my.toml".into());
+        for path in [
+            ".rig.toml",
+            "sub/.RIG.toml",
+            "real.toml",
+            "sub/my.toml",
+            "link",
+            "hard",
+        ] {
+            assert!(locate(&root, &hidden, path).unwrap().is_none(), "{path}");
+        }
+        let found: Vec<_> = walk(&root, &hidden, &root)
+            .flatten()
+            .filter(|e| !e.path().is_dir())
+            .map(|e| relative(&root, e.path()))
+            .collect();
+        assert_eq!(found, ["open"]);
+    }
+
+    #[test]
+    fn traversal_absolute_paths_and_symlink_escapes_are_refused() {
+        let (_tmp, root) = project(&[("inside", "x\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "secret\n").unwrap();
+        symlink(outside.path(), root.join("outside")).unwrap();
+        symlink("missing-target", root.join("broken")).unwrap();
+        let hidden = Hidden::default();
+        let absolute = root.join("inside").to_string_lossy().into_owned();
+        for path in ["..", "../outside", absolute.as_str()] {
+            let error = locate(&root, &hidden, path).unwrap_err().to_string();
+            assert!(error.contains("not allowed"), "{path}: {error}");
+        }
+        assert!(locate(&root, &hidden, "outside/secret").is_err());
+        assert!(locate(&root, &hidden, "broken").is_err());
+        assert!(locate(&root, &hidden, "inside").unwrap().is_some());
+    }
 }

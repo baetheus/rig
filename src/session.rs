@@ -1,14 +1,14 @@
 //! The conversation, held in memory, and the handling of tool calls.
 
 use crate::{
-    config::Config,
-    perms,
+    config::{Config, SYSTEM, UNATTENDED},
+    net, perms,
     tools::{self, Gate, Parsed},
     ui::{self, Choice, User},
 };
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// What came of answering a message.
 enum Outcome {
@@ -22,18 +22,28 @@ pub struct Session {
     config: Config,
     root: PathBuf,
     perms: perms::Perms,
+    agent: ureq::Agent,
     history: Vec<Value>,
 }
 
 impl Session {
     pub fn new(config: Config, root: PathBuf) -> Self {
-        let mut system = config.system_prompt.clone();
+        let mut system = config.system_prompt.as_deref().unwrap_or(SYSTEM).to_string();
         if config.mode.unattended {
-            system = format!("{system}\n\n{}", config.unattended_prompt);
+            let addition = config.unattended_prompt.as_deref().unwrap_or(UNATTENDED);
+            system = format!("{system}\n\n{addition}");
         }
+        let agent = net::agent(
+            net::Timeouts {
+                global: Some(Duration::from_secs(config.limits.url_timeout_secs as u64)),
+                ..net::Timeouts::default()
+            },
+            true,
+        );
         Self {
             history: vec![json!({"role": "system", "content": system})],
             perms: perms::Perms::default(),
+            agent,
             config,
             root,
         }
@@ -45,7 +55,7 @@ impl Session {
         &mut self,
         prompt: &str,
         user: &mut dyn User,
-        mut model: impl FnMut(&[Value], usize) -> Result<Value>,
+        mut model: impl FnMut(&[Value], usize, &mut dyn User) -> Result<Value>,
     ) -> Result<()> {
         let system = self.history[0]["content"].as_str().unwrap_or_default();
         ui::start(&self.config, system, prompt);
@@ -62,7 +72,7 @@ impl Session {
                 );
             }
             round += 1;
-            let msg = model(&self.history, round)?;
+            let msg = model(&self.history, round, user)?;
             match self.answer(&msg, user) {
                 Outcome::Done => return Ok(()),
                 Outcome::Continue(results) => {
@@ -84,11 +94,11 @@ impl Session {
             .map(Vec::as_slice)
             .unwrap_or_default();
         if let Some(text) = msg["content"].as_str().filter(|t| !t.trim().is_empty()) {
-            if unattended && !calls.is_empty() {
-                // Keep stdout for the patch.
-                eprintln!("{}", ui::clean(text).trim_start_matches('\n').trim_end());
-            } else {
+            if calls.is_empty() {
                 ui::response(text);
+            } else {
+                // Keep stdout for the final response or patch, even interactively.
+                ui::commentary(text);
             }
         }
 
@@ -122,17 +132,6 @@ impl Session {
             .collect();
         let mut answers = user.ask(&questions).into_iter();
 
-        // Attach each decision to its call. Both are in the order of the calls.
-        let parsed: Vec<Result<(Parsed, bool)>> = parsed
-            .into_iter()
-            .map(|parsed| {
-                parsed.map(|p| {
-                    let allowed = p.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
-                    (p, allowed)
-                })
-            })
-            .collect();
-
         let mut choose = |patch: &str| {
             if unattended {
                 Choice::Print
@@ -145,13 +144,16 @@ impl Session {
             hidden: &self.config.hidden_files,
             model: &self.config.model,
             limits: &self.config.limits,
+            agent: &self.agent,
             answers: &mut answers,
             choose: &mut choose,
         };
 
         let mut results = Vec::new();
         for (index, (call, parsed)) in calls.iter().zip(parsed).enumerate() {
-            let out = parsed.and_then(|(parsed, allowed)| {
+            let out = parsed.and_then(|parsed| {
+                let allowed =
+                    parsed.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
                 if allowed {
                     parsed.run(&mut env)
                 } else if unattended {
@@ -225,8 +227,8 @@ mod tests {
     #[test]
     fn unattended_adds_its_prompt_to_the_system_prompt() {
         let mut config = Config {
-            system_prompt: "base".into(),
-            unattended_prompt: "limits".into(),
+            system_prompt: Some("base".into()),
+            unattended_prompt: Some("limits".into()),
             ..Config::default()
         };
         config.mode.unattended = true;
@@ -251,7 +253,7 @@ mod tests {
             choices: vec!["p", "n", "y", "n"],
         };
         session
-            .send("p", &mut user, |_, _| Ok(replies.next().unwrap()))
+            .send("p", &mut user, |_, _, _| Ok(replies.next().unwrap()))
             .unwrap();
         assert!(user.choices.is_empty());
         let results: Vec<&str> = session
@@ -280,7 +282,7 @@ mod tests {
         let mut replies = vec![reply].into_iter();
         let mut user = Script { choices: vec!["y"] };
         session
-            .send("p", &mut user, |_, _| Ok(replies.next().unwrap()))
+            .send("p", &mut user, |_, _, _| Ok(replies.next().unwrap()))
             .unwrap();
         assert!(root.join("x").exists());
     }

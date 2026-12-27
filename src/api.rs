@@ -1,10 +1,14 @@
 //! Chat Completions requests: retries, limits and verbose output.
 
-use crate::{config::Config, tools, ui};
+use crate::{
+    config::Config,
+    content_hash, net, tools,
+    ui::{self, User},
+};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    io::{self, Read},
+    io,
     path::Path,
     time::{Duration, Instant},
 };
@@ -29,6 +33,62 @@ struct Failure {
     transient: bool,
 }
 
+/// Run attempts until one succeeds or the user declines a transient retry.
+fn retry<T>(
+    unattended: bool,
+    user: &mut dyn User,
+    mut attempt: impl FnMut() -> Result<T, Failure>,
+) -> Result<T> {
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(failure) => {
+                let again = failure.transient
+                    && !unattended
+                    && user.choice(&format!(
+                        "{}\nRetry the request? [y/N]: ",
+                        ui::clean(&failure.message)
+                    )) == "y";
+                if !again {
+                    return Err(anyhow!(failure.message));
+                }
+            }
+        }
+    }
+}
+
+fn status_failure(code: u16, body: &str, error_chars: usize) -> Option<Failure> {
+    if code >= 400 {
+        Some(Failure {
+            message: ui::api_error(code, body, error_chars),
+            transient: matches!(code, 408 | 429) || code >= 500,
+        })
+    } else if code >= 300 {
+        Some(Failure {
+            message: format!("HTTP {code}: redirects are not followed; check the base URL"),
+            transient: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn size_failure(actual: usize, max_bytes: usize) -> Option<Failure> {
+    (actual > max_bytes).then(|| Failure {
+        message: format!("the response is over {max_bytes} bytes"),
+        transient: false,
+    })
+}
+
+/// Headers used for verbose logging; the real key is never included.
+fn request_headers(key: &str) -> Vec<(&'static str, &'static [u8])> {
+    let mut headers: Vec<(&str, &[u8])> = vec![("content-type", CONTENT_TYPE.as_bytes())];
+    if !key.is_empty() {
+        headers.push(("authorization", b"Bearer [redacted]"));
+    }
+    headers
+}
+
 pub struct Api {
     agent: ureq::Agent,
     base: String,
@@ -48,22 +108,20 @@ impl Api {
         let limits = config.limits;
         let seconds = |n: usize| Some(Duration::from_secs(n as u64));
         Self {
-            agent: ureq::Agent::config_builder()
-                // Environment variables are not read.
-                .proxy(None)
-                // The key goes to the configured server only.
-                .max_redirects(0)
+            agent: net::agent(
+                net::Timeouts {
+                    connect: seconds(limits.connect_timeout_secs),
+                    // Responses aren't streamed, so allow a long silence before giving up.
+                    response: seconds(limits.response_timeout_secs),
+                    global: None,
+                },
                 // Keep error responses, so their body can be shown.
-                .http_status_as_error(false)
-                .timeout_connect(seconds(limits.connect_timeout_secs))
-                // Responses aren't streamed, so allow a long silence before giving up.
-                .timeout_per_read(seconds(limits.response_timeout_secs))
-                .build()
-                .into(),
+                false,
+            ),
             base: config.base_url.clone(),
             key: config.api_key.clone(),
             model: config.model.clone(),
-            project: tools::content_hash(&root.display().to_string()),
+            project: content_hash(&root.display().to_string()),
             unattended: config.mode.unattended,
             verbose: config.mode.verbose,
             max_bytes: limits.response_bytes,
@@ -73,36 +131,34 @@ impl Api {
     }
 
     /// Request the next message, offering to retry failures that may pass.
-    pub fn request(&mut self, history: &[Value], round: usize) -> Result<Value> {
+    pub fn request(
+        &mut self,
+        history: &[Value],
+        round: usize,
+        user: &mut dyn User,
+    ) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let mut body = json!({"model": self.model, "messages": history,
                 "tools": tools::schema(self.unattended)});
         // Routes a project's requests to the same cache. Other providers may reject the field.
-        if url.starts_with("https://api.openai.com/") {
+        if net::is_openai(&url) {
             body["prompt_cache_key"] = json!(format!("rig-{:016x}", self.project));
         }
-        let (started, bytes) = loop {
+        let (started, bytes) = retry(self.unattended, user, || {
             if self.verbose {
-                self.show_request(&url, &body)?;
+                self.show_request(&url, &body).map_err(|e| Failure {
+                    message: e.to_string(),
+                    transient: false,
+                })?;
             }
             let started = Instant::now();
-            match self.send(&url, &body) {
-                Ok(bytes) => break (started, bytes),
-                Err(failure) => {
-                    let retry = failure.transient
-                        && !self.unattended
-                        && ui::choice(&format!(
-                            "{}\nRetry the request? [y/N]: ",
-                            ui::clean(&failure.message)
-                        )) == "y";
-                    if !retry {
-                        return Err(anyhow!(failure.message));
-                    }
-                }
-            }
-        };
+            self.send(&url, &body).map(|bytes| (started, bytes))
+        })?;
         let res: Value = serde_json::from_slice(&bytes).context("no valid JSON from the server")?;
         ui::metadata(&res["usage"], round, started.elapsed(), &mut self.tokens);
+        if res["choices"][0]["finish_reason"].as_str() == Some("length") {
+            ui::warning("the model response was truncated at its output limit");
+        }
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
             let shown: String = res.to_string().chars().take(self.error_chars).collect();
@@ -112,14 +168,10 @@ impl Api {
     }
 
     fn show_request(&self, url: &str, body: &Value) -> Result<()> {
-        let mut headers: Vec<(&str, &[u8])> = vec![("content-type", CONTENT_TYPE.as_bytes())];
-        if !self.key.is_empty() {
-            // The key stays out of terminals and logs.
-            headers.push(("authorization", b"Bearer [redacted]"));
-        }
+        // The key stays out of terminals and logs.
         ui::http(
             &format!("> POST {url}"),
-            &headers,
+            &request_headers(&self.key),
             &serde_json::to_vec(body)?,
         );
         Ok(())
@@ -139,11 +191,11 @@ impl Api {
         let code = response.status().as_u16();
         // Read first, so a timeout isn't reported as invalid JSON.
         let mut bytes = Vec::new();
-        let read = response
-            .body_mut()
-            .as_reader()
-            .take(self.max_bytes as u64 + 1)
-            .read_to_end(&mut bytes);
+        let read = net::read_capped(
+            response.body_mut().as_reader(),
+            self.max_bytes,
+            &mut bytes,
+        );
         // Shown even if reading failed, with whatever arrived.
         if self.verbose {
             let received: Vec<(&str, &[u8])> = response
@@ -154,25 +206,16 @@ impl Api {
             let status = format!("< {:?} {}", response.version(), response.status());
             ui::http(&status, &received, &bytes);
         }
-        if code >= 400 {
-            let body = String::from_utf8_lossy(&bytes);
-            return Err(Failure {
-                message: ui::api_error(code, &body, self.error_chars),
-                transient: code == 429 || code >= 500,
-            });
-        }
-        if code >= 300 {
-            return Err(Failure {
-                message: format!("HTTP {code}: redirects are not followed; check the base URL"),
-                transient: false,
-            });
+        if let Some(failure) = status_failure(
+            code,
+            &String::from_utf8_lossy(&bytes),
+            self.error_chars,
+        ) {
+            return Err(failure);
         }
         read.map_err(|e| failed(e.into()))?;
-        if bytes.len() > self.max_bytes {
-            return Err(Failure {
-                message: format!("the response is over {} bytes", self.max_bytes),
-                transient: false,
-            });
+        if let Some(failure) = size_failure(bytes.len(), self.max_bytes) {
+            return Err(failure);
         }
         Ok(bytes)
     }
@@ -181,6 +224,22 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Choice;
+
+    struct Script(Vec<&'static str>);
+
+    impl User for Script {
+        fn choice(&mut self, _: &str) -> String {
+            assert!(!self.0.is_empty(), "extra prompt");
+            self.0.remove(0).into()
+        }
+        fn ask(&mut self, _: &[String]) -> Vec<String> {
+            unreachable!()
+        }
+        fn choose(&mut self, _: &str) -> Choice {
+            unreachable!()
+        }
+    }
 
     #[test]
     fn only_timeouts_can_be_retried() {
@@ -191,5 +250,51 @@ mod tests {
         // A timeout while reading the body arrives wrapped in an I/O error.
         let wrapped = ureq::Error::Timeout(ureq::Timeout::PerRead).into_io();
         assert!(timed_out(&wrapped.into()));
+    }
+
+    #[test]
+    fn transient_statuses_retry_through_the_user() {
+        let mut user = Script(vec!["y", "y", "y"]);
+        let mut statuses = [408, 429, 503].into_iter();
+        let out = retry(false, &mut user, || match statuses.next() {
+            Some(code) => Err(status_failure(code, "", 50).unwrap()),
+            None => Ok("done"),
+        })
+        .unwrap();
+        assert_eq!(out, "done");
+        assert!(user.0.is_empty());
+
+        let mut user = Script(Vec::new());
+        assert!(retry(true, &mut user, || {
+            Err::<(), _>(status_failure(408, "", 50).unwrap())
+        })
+        .is_err());
+        assert!(retry(false, &mut user, || {
+            Err::<(), _>(status_failure(400, "", 50).unwrap())
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn statuses_and_oversized_bodies_are_classified() {
+        for code in [408, 429, 500, 503] {
+            assert!(status_failure(code, "", 50).unwrap().transient, "{code}");
+        }
+        assert!(!status_failure(400, "", 50).unwrap().transient);
+        let redirect = status_failure(302, "", 50).unwrap();
+        assert!(!redirect.transient && redirect.message.contains("redirects"));
+        assert!(status_failure(200, "", 50).is_none());
+        assert!(size_failure(11, 10).is_some());
+        assert!(size_failure(10, 10).is_none());
+    }
+
+    #[test]
+    fn verbose_headers_redact_the_key() {
+        let headers = request_headers("secret");
+        assert_eq!(headers[1].1, b"Bearer [redacted]");
+        assert!(headers
+            .iter()
+            .all(|(_, value)| !String::from_utf8_lossy(value).contains("secret")));
+        assert_eq!(request_headers("").len(), 1);
     }
 }

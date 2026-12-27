@@ -1,4 +1,5 @@
 /.direnv
 /target
 /.patches
+/result
 .env

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     fs,
-    io::{self, BufRead, IsTerminal},
+    io::{self, BufRead, IsTerminal, Write},
     time::Duration,
 };
 
@@ -19,35 +19,19 @@ pub fn clean(s: &str) -> String {
                 '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             )
     };
-    s.replace("\r\n", "\n")
-        .chars()
-        .map(|c| {
-            if hidden(c) {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
-
-/// Prompts use stderr, so stdout can be redirected. If stdin is a pipe the
-/// answer comes from the terminal, never from the piped text.
-/// Returns None when there is no one to answer.
-pub fn read_answer(prompt: &str) -> Option<String> {
-    eprint!("{prompt}");
-    let mut s = String::new();
-    let read = if io::stdin().is_terminal() {
-        io::stdin().read_line(&mut s)
-    } else {
-        fs::File::open("/dev/tty").and_then(|tty| io::BufReader::new(tty).read_line(&mut s))
-    };
-    read.ok().filter(|&n| n > 0).map(|_| s.trim().to_string())
-}
-
-/// A lowercased answer to a multiple-choice prompt; empty if unanswered.
-pub fn choice(prompt: &str) -> String {
-    read_answer(prompt).unwrap_or_default().to_lowercase()
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            out.push('\n');
+        } else if hidden(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// What the user wants done with a proposed patch.
@@ -59,64 +43,94 @@ pub enum Choice {
     Print,
 }
 
-/// Show a patch and ask what to do with it.
-pub fn choose(patch: &str) -> Choice {
-    eprintln!("\n{}", clean(patch));
-    // With no one to ask, write nothing.
-    let Some(answer) = read_answer("Apply? [y]es / [s]ave patchfile only / [N]o: ") else {
-        return Choice::Reject("no one was available to confirm it".into());
-    };
-    match answer.to_lowercase().as_str() {
-        "y" => Choice::Apply,
-        "s" => Choice::Save,
-        _ => {
-            Choice::Reject(read_answer("Message to the assistant (optional): ").unwrap_or_default())
-        }
+/// A terminal and, when stdin is piped, one persistent buffered /dev/tty.
+pub struct Terminal {
+    tty: Option<io::BufReader<fs::File>>,
+}
+
+impl Terminal {
+    pub fn new() -> Self {
+        let tty = if io::stdin().is_terminal() {
+            None
+        } else {
+            fs::File::open("/dev/tty").ok().map(io::BufReader::new)
+        };
+        Self { tty }
+    }
+
+    /// Prompts use stderr. Returns None when there is no one to answer.
+    fn read_answer(&mut self, prompt: &str) -> Option<String> {
+        eprint!("{prompt}");
+        let mut s = String::new();
+        let read = if io::stdin().is_terminal() {
+            io::stdin().read_line(&mut s)
+        } else {
+            self.tty.as_mut()?.read_line(&mut s)
+        };
+        read.ok().filter(|&n| n > 0).map(|_| s.trim().to_string())
+    }
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 /// Whoever answers the prompts of a session. Tests script the answers.
 pub trait User {
+    fn choice(&mut self, prompt: &str) -> String;
+    fn ask(&mut self, questions: &[String]) -> Vec<String>;
+    fn choose(&mut self, patch: &str) -> Choice;
+}
+
+impl User for Terminal {
     fn choice(&mut self, prompt: &str) -> String {
-        choice(prompt)
+        self.read_answer(prompt).unwrap_or_default().to_lowercase()
     }
+
     fn ask(&mut self, questions: &[String]) -> Vec<String> {
-        ask(questions)
+        ask_with(questions, |prompt| self.read_answer(prompt))
     }
+
     fn choose(&mut self, patch: &str) -> Choice {
-        choose(patch)
+        eprintln!("\n{}", clean(patch));
+        // With no one to ask, write nothing.
+        let Some(answer) = self.read_answer("Apply? [y]es / [s]ave patchfile only / [N]o: ") else {
+            return Choice::Reject("no one was available to confirm it".into());
+        };
+        match answer.to_lowercase().as_str() {
+            "y" => Choice::Apply,
+            "s" => Choice::Save,
+            _ => Choice::Reject(
+                self.read_answer("Message to the assistant (optional): ")
+                    .unwrap_or_default(),
+            ),
+        }
     }
 }
 
-pub struct Terminal;
-
-impl User for Terminal {}
-
 /// Print what a run starts with.
 pub fn start(config: &Config, system: &str, prompt: &str) {
-    let mode = if config.mode.unattended {
-        "unattended"
-    } else {
-        "interactive"
-    };
-    let file = config.file.as_ref().map(|path| path.display().to_string());
-    let hidden = config.extra_hidden.join(", ");
-    for (name, value) in [
-        ("Base URL", Some(config.base_url.as_str())),
-        ("Model", Some(config.model.as_str())),
-        ("Mode", Some(mode)),
-        ("Config", file.as_deref()),
-        (
-            "Added Hidden Files",
-            (!hidden.is_empty()).then_some(hidden.as_str()),
-        ),
-        ("System Prompt", Some(system)),
-        ("Prompt", Some(prompt)),
-    ] {
-        if let Some(value) = value {
-            eprintln!("{name}: {}", clean(value));
-        }
+    let show = |name: &str, value: &str| eprintln!("{name}: {}", clean(value));
+    show("Base URL", &config.base_url);
+    show("Model", &config.model);
+    show(
+        "Mode",
+        if config.mode.unattended {
+            "unattended"
+        } else {
+            "interactive"
+        },
+    );
+    if let Some(path) = &config.file {
+        show("Config", &path.display().to_string());
     }
+    if !config.extra_hidden.is_empty() {
+        show("Added Hidden Files", &config.extra_hidden.join(", "));
+    }
+    show("System Prompt", system);
+    show("Prompt", prompt);
 }
 
 /// Print an HTTP request or response.
@@ -193,16 +207,12 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
             }
         }
     }
+    for answer in &mut answers {
+        if answer.is_empty() {
+            *answer = "(no answer)".into();
+        }
+    }
     answers
-        .into_iter()
-        .map(|a| {
-            if a.is_empty() {
-                "(no answer)".into()
-            } else {
-                a
-            }
-        })
-        .collect()
 }
 
 /// Running token counts for a session.
@@ -297,6 +307,30 @@ pub fn response(text: &str) {
     println!("{}", clean(text).trim_start_matches('\n').trim_end());
 }
 
+/// Intermediate model text never contaminates redirected stdout.
+pub fn commentary(text: &str) {
+    eprintln!("{}", clean(text).trim_start_matches('\n').trim_end());
+}
+
+/// Print a patch exactly when redirected, but sanitize it on a terminal.
+pub fn print_patch(patch: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    if out.is_terminal() {
+        out.write_all(clean(patch).as_bytes())?;
+    } else {
+        out.write_all(patch.as_bytes())?;
+    }
+    out.flush()
+}
+
+pub fn status(message: &str) {
+    eprintln!("{}", clean(message));
+}
+
+pub fn progress(current: usize, total: usize, item: &str) {
+    eprintln!("\n[{current}/{total}] {item}");
+}
+
 pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
     let json: Value = serde_json::from_str(body).unwrap_or_default();
     let detail = json["error"]["message"]
@@ -306,6 +340,7 @@ pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
         .unwrap_or_else(|| body.trim().chars().take(max_chars).collect());
     let hint = match code {
         401 | 403 => "\nhint: check the API key",
+        408 => "\nhint: the request timed out; try again",
         404 => "\nhint: check the base URL and model name",
         429 => "\nhint: rate limited or out of credit; try again later",
         500.. => "\nhint: the provider failed; try again",
@@ -390,5 +425,6 @@ mod tests {
     #[test]
     fn hidden_characters_are_shown() {
         assert_eq!(clean("a\x1b\u{202e}\r\n"), "a\\u{1b}\\u{202e}\n");
+        assert_eq!(clean("a\r\rb\n"), "a\\u{d}\\u{d}b\n");
     }
 }

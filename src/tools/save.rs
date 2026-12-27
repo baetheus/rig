@@ -1,11 +1,12 @@
 //! The save tool: plan the changes, render them as a patch, then apply or store it.
 
-use super::{content_hash, string_type, Call, Env, Reply, Schema};
+use super::{string_type, Env, Reply, Schema};
 use crate::{
+    content_hash,
     paths::{locate, resolve, Hidden},
-    ui::{clean, Choice},
+    ui::{self, Choice},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
 use diffy::{DiffOptions, PatchFormatter};
 use serde::Deserialize;
@@ -13,9 +14,9 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -129,41 +130,62 @@ fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
 }
 
-fn read_original(root: &Path, key: &str) -> Result<String> {
-    let text = fs::read_to_string(root.join(key)).with_context(|| format!("cannot read {key}"))?;
+fn read_original(root: &Path, key: &str, limits: &crate::config::Limits) -> Result<String> {
+    let path = root.join(key);
+    let meta = fs::metadata(&path).with_context(|| format!("cannot read {key}"))?;
+    ensure!(
+        meta.is_file() && meta.len() < limits.read_file_bytes as u64,
+        "{key}: not a regular file under {} bytes",
+        limits.read_file_bytes
+    );
+    let text = fs::read_to_string(path).with_context(|| format!("cannot read {key}"))?;
     ensure!(!text.contains('\0'), "{key}: binary content");
     Ok(text)
 }
 
-/// Removing or renaming through a symlink would act on its target instead.
+/// Reject every symlink component, including one hidden by a trailing slash.
 fn ensure_not_link(root: &Path, path: &str) -> Result<()> {
-    ensure!(
-        !root.join(path).is_symlink(),
-        "{path}: cannot remove or rename a symlink"
-    );
+    let mut full = root.to_path_buf();
+    for component in Path::new(path).components() {
+        if let Component::Normal(part) = component {
+            full.push(part);
+            ensure!(
+                !full.is_symlink(),
+                "{path}: cannot remove or rename through a symlink"
+            );
+        }
+    }
     Ok(())
 }
 
 fn apply_edits(path: &str, mut text: String, edits: &[Edit]) -> Result<String> {
     for Edit { old, new } in edits {
         ensure!(!old.is_empty(), "{path}: 'old' is empty");
-        // Count overlapping matches too.
-        let hits = text
-            .char_indices()
-            .filter(|(i, _)| text[*i..].starts_with(old.as_str()))
-            .count();
-        ensure!(
-            hits == 1,
-            "{path}: 'old' matched {hits} times, need exactly 1"
-        );
-        text = text.replacen(old.as_str(), new, 1);
+        let Some(pos) = text.find(old) else {
+            bail!("{path}: 'old' matched 0 times, need exactly 1");
+        };
+        // Start after the first character so overlapping matches are rejected too.
+        let next = pos + old.chars().next().unwrap().len_utf8();
+        if text[next..].contains(old) {
+            let hits = text
+                .char_indices()
+                .filter(|(i, _)| text[*i..].starts_with(old.as_str()))
+                .count();
+            bail!("{path}: 'old' matched {hits} times, need exactly 1");
+        }
+        text.replace_range(pos..pos + old.len(), new);
     }
     ensure!(!text.contains('\0'), "{path}: binary content");
     Ok(text)
 }
 
 /// Work out what would change, without writing anything.
-fn plan(root: &Path, hidden: &Hidden, requests: &[Request]) -> Result<Changes> {
+fn plan(
+    root: &Path,
+    hidden: &Hidden,
+    limits: &crate::config::Limits,
+    requests: &[Request],
+) -> Result<Changes> {
     let mut changes = Changes::new();
     // Every path that is changed or renamed to, so no two changes can collide.
     let mut taken = BTreeSet::new();
@@ -178,7 +200,7 @@ fn plan(root: &Path, hidden: &Hidden, requests: &[Request]) -> Result<Changes> {
             Request::Remove { path } => {
                 let key = patch_key(root, hidden, path)?;
                 ensure_not_link(root, path)?;
-                let orig = read_original(root, &key)?;
+                let orig = read_original(root, &key, limits)?;
                 let executable = executable(&root.join(&key));
                 (key, Change::Remove { orig, executable })
             }
@@ -188,7 +210,7 @@ fn plan(root: &Path, hidden: &Hidden, requests: &[Request]) -> Result<Changes> {
                 edits,
             } => {
                 let key = patch_key(root, hidden, path)?;
-                let orig = read_original(root, &key)?;
+                let orig = read_original(root, &key, limits)?;
                 let new = apply_edits(path, orig.clone(), edits)?;
                 let rename = match rename {
                     Some(to) => {
@@ -260,14 +282,14 @@ fn store(root: &Path, patch: &str) -> Result<String> {
     Ok(name)
 }
 
-impl Call for Save {
+impl Save {
     /// Build and check a patch, then do what the user chooses. rig is done if
     /// the patch was applied or printed.
-    fn run(&self, env: &mut Env) -> Result<Reply> {
+    pub(super) fn run(&self, env: &mut Env) -> Result<Reply> {
         let root = env.root;
         let subject = clean_subject(&self.subject);
         ensure!(!subject.is_empty(), "'subject' is empty");
-        let changes = plan(root, env.hidden, &self.changes)?;
+        let changes = plan(root, env.hidden, env.limits, &self.changes)?;
         let model = env.model.replace(char::is_control, "");
         let patch = format!(
             "Subject: {subject}\nOrigin: rig:{model}\n\n{}",
@@ -275,26 +297,17 @@ impl Call for Save {
         );
         let result = match (env.choose)(&patch) {
             Choice::Apply => {
-                apply(root, env.hidden, &changes).context("could not apply the patch")?;
-                eprintln!("Patch applied.");
+                apply(root, env.hidden, env.limits, &changes).context("could not apply the patch")?;
+                ui::status("Patch applied.");
                 return Ok(("Patch applied.".into(), true));
             }
             Choice::Print => {
-                // Exact when redirected, but never able to drive a terminal.
-                let mut out = io::stdout();
-                let shown = if out.is_terminal() {
-                    clean(&patch)
-                } else {
-                    patch
-                };
-                out.write_all(shown.as_bytes())
-                    .and_then(|()| out.flush())
-                    .context("could not print the patch")?;
+                ui::print_patch(&patch).context("could not print the patch")?;
                 return Ok(("Patch printed.".into(), true));
             }
             Choice::Save => {
                 let name = store(root, &patch)?;
-                eprintln!("Patch saved to {name}");
+                ui::status(&format!("Patch saved to {name}"));
                 format!("User saved the patch to {name} without applying it. Files are unchanged.")
             }
             Choice::Reject(why) if why.is_empty() => "User rejected the patch.".into(),
@@ -346,10 +359,6 @@ fn render(changes: &Changes) -> String {
     out
 }
 
-fn create_parent(path: &Path) -> io::Result<()> {
-    path.parent().map_or(Ok(()), fs::create_dir_all)
-}
-
 /// New content written next to its destination, waiting to be moved there.
 /// Dropping it removes the temporary file if it was not moved.
 struct Staged {
@@ -365,7 +374,7 @@ impl Drop for Staged {
 
 fn stage(target: PathBuf, content: &str, permissions: Option<fs::Permissions>) -> Result<Staged> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    create_parent(&target)?;
+    target.parent().map_or(Ok(()), fs::create_dir_all)?;
     let temp = target.with_file_name(format!(
         ".rig-tmp-{}-{}",
         std::process::id(),
@@ -394,41 +403,44 @@ enum Step {
     Delete(PathBuf),
 }
 
-fn apply(root: &Path, hidden: &Hidden, changes: &Changes) -> Result<()> {
+fn apply(
+    root: &Path,
+    hidden: &Hidden,
+    limits: &crate::config::Limits,
+    changes: &Changes,
+) -> Result<()> {
     // A symlink may have appeared, which would redirect a write.
-    let same_place = |path: &str| -> Result<()> {
+    let check = |path: &str, vacant: bool| -> Result<()> {
         ensure!(
             patch_key(root, hidden, path)? == path,
             "{path}: now points elsewhere"
         );
-        Ok(())
-    };
-    let vacant = |path: &str| -> Result<()> {
-        same_place(path)?;
-        ensure!(
-            !root.join(path).exists(),
-            "{path}: now exists; call save again"
-        );
+        if vacant {
+            ensure!(
+                !root.join(path).exists(),
+                "{path}: now exists; call save again"
+            );
+        }
         Ok(())
     };
     // The user may have taken a while, so check every file before writing any.
     for (path, change) in changes {
         let orig = match change {
             Change::Create(_) => {
-                vacant(path)?;
+                check(path, true)?;
                 continue;
             }
             Change::Remove { orig, .. } => orig,
             Change::Modify { orig, rename, .. } => {
                 if let Some(to) = rename {
-                    vacant(to)?;
+                    check(to, true)?;
                 }
                 orig
             }
         };
-        same_place(path)?;
+        check(path, false)?;
         ensure!(
-            fs::read_to_string(root.join(path)).is_ok_and(|now| now == *orig),
+            read_original(root, path, limits).is_ok_and(|now| now == *orig),
             "{path}: changed since the patch was made; call save again"
         );
     }
@@ -442,16 +454,18 @@ fn apply(root: &Path, hidden: &Hidden, changes: &Changes) -> Result<()> {
                 moved_from: None,
             },
             Change::Remove { .. } => Step::Delete(full),
-            Change::Modify { orig, new, rename } => match rename.as_ref().map(|to| root.join(to)) {
-                Some(target) if orig == new => Step::Move(full, target),
-                target => {
-                    let permissions = fs::metadata(&full)?.permissions();
-                    ensure!(!permissions.readonly(), "{path}: is read-only");
-                    let moved_from = target.is_some().then(|| full.clone());
-                    let staged = stage(target.unwrap_or(full), new, Some(permissions))?;
-                    Step::Put { staged, moved_from }
+            Change::Modify { orig, new, rename } => {
+                let permissions = fs::metadata(&full)?.permissions();
+                ensure!(!permissions.readonly(), "{path}: is read-only");
+                match rename.as_ref().map(|to| root.join(to)) {
+                    Some(target) if orig == new => Step::Move(full, target),
+                    target => {
+                        let moved_from = target.is_some().then(|| full.clone());
+                        let staged = stage(target.unwrap_or(full), new, Some(permissions))?;
+                        Step::Put { staged, moved_from }
+                    }
                 }
-            },
+            }
         });
     }
     // Each file is replaced atomically.
@@ -464,7 +478,7 @@ fn apply(root: &Path, hidden: &Hidden, changes: &Changes) -> Result<()> {
                 }
             }
             Step::Move(from, to) => {
-                create_parent(&to)?;
+                to.parent().map_or(Ok(()), fs::create_dir_all)?;
                 fs::rename(from, to)?;
             }
             Step::Delete(path) => fs::remove_file(path)?,
@@ -509,7 +523,7 @@ mod tests {
                 {"type": "create", "path": "h", "content": ""}]),
         ] {
             let requests = Vec::<Request>::deserialize(&changes).unwrap();
-            let planned = plan(&root, &Hidden::default(), &requests);
+            let planned = plan(&root, &Hidden::default(), &Limits::default(), &requests);
             assert!(planned.is_err(), "{changes}");
         }
         let extra = json!({"type": "remove", "path": "f", "content": ""});
@@ -521,17 +535,72 @@ mod tests {
         let (_tmp, root) = project(&[("f", "a\n"), ("g", "edited\n")]);
         let change = || modify("a\n", "b\n", None);
         let stale = Changes::from([("f".into(), change()), ("g".into(), change())]);
-        let hidden = Hidden::default();
-        assert!(apply(&root, &hidden, &stale).is_err());
+        let (hidden, limits) = (Hidden::default(), Limits::default());
+        assert!(apply(&root, &hidden, &limits, &stale).is_err());
         assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "a\n");
         let existing = Changes::from([("f".into(), Change::Create("b\n".into()))]);
-        assert!(apply(&root, &hidden, &existing).is_err());
+        assert!(apply(&root, &hidden, &limits, &existing).is_err());
         let occupied = Changes::from([("f".into(), modify("a\n", "a\n", Some("g")))]);
-        assert!(apply(&root, &hidden, &occupied).is_err());
+        assert!(apply(&root, &hidden, &limits, &occupied).is_err());
         let outside = Changes::from([("../x".into(), Change::Create("x\n".into()))]);
-        assert!(apply(&root, &hidden, &outside).is_err());
+        assert!(apply(&root, &hidden, &limits, &outside).is_err());
         assert!(patch_key(&root, &hidden, ".git/hooks/pre-commit").is_err());
         assert!(patch_key(&root, &Hidden::none(), ".git/hooks/pre-commit").is_err());
+    }
+
+    #[test]
+    fn edits_reject_overlapping_matches() {
+        let edits = [Edit {
+            old: "aba".into(),
+            new: "x".into(),
+        }];
+        let error = apply_edits("f", "ababa".into(), &edits)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matched 2 times"), "{error}");
+        let edits = [Edit {
+            old: "one".into(),
+            new: "two".into(),
+        }];
+        assert_eq!(apply_edits("f", "one".into(), &edits).unwrap(), "two");
+    }
+
+    #[test]
+    fn save_refuses_fifos_large_files_and_symlink_renames() {
+        let (_tmp, root) = project(&[("f", "1234"), ("real/file", "x\n")]);
+        let limits = Limits {
+            read_file_bytes: 4,
+            ..Limits::default()
+        };
+        assert!(read_original(&root, "f", &limits).is_err());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(root.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+        assert!(read_original(&root, "pipe", &Limits::default()).is_err());
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        assert!(ensure_not_link(&root, "link/file").is_err());
+        assert!(ensure_not_link(&root, "link/").is_err());
+    }
+
+    #[test]
+    fn pure_renames_respect_read_only_files() {
+        let (_tmp, root) = project(&[("f", "x\n")]);
+        fs::set_permissions(root.join("f"), fs::Permissions::from_mode(0o444)).unwrap();
+        let args = json!({"subject": "move", "changes": [
+            {"type": "modify", "path": "f", "rename": "g"}
+        ]});
+        let result = call(
+            &root,
+            &Hidden::default(),
+            &Limits::default(),
+            "save",
+            &args,
+            |_| Choice::Apply,
+        );
+        assert!(result.is_err());
+        assert!(root.join("f").exists() && !root.join("g").exists());
     }
 
     #[test]
