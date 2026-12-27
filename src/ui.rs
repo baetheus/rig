@@ -1,6 +1,6 @@
 //! Everything shown to the user, and everything asked of them.
 
-use crate::config::Config;
+use crate::{config::Config, net::Traffic};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -209,6 +209,16 @@ fn ask_with(questions: &[String], mut read: impl FnMut(&str) -> Option<String>) 
     answers
 }
 
+/// Changes in a patch that was applied, saved or printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PatchTotals {
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub files_added: usize,
+    pub files_changed: usize,
+    pub files_removed: usize,
+}
+
 /// Running token counts for a session.
 #[derive(Default, Clone, Copy)]
 pub struct TokenTotals {
@@ -253,6 +263,70 @@ fn format_duration(elapsed: Duration) -> String {
     } else {
         format!("{}h{}m{}s", total / 3600, (total % 3600) / 60, total % 60)
     }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn footer_text(
+    elapsed: Duration,
+    steps: usize,
+    tokens: TokenTotals,
+    api: Traffic,
+    tools: Traffic,
+    patch: Option<PatchTotals>,
+) -> String {
+    let label = if steps == 1 { "step" } else { "steps" };
+    let mut out = format!(
+        "Session totals: {steps} {label} in {} | tokens: {} in, {} out, {} cached | \
+         API bodies: {} sent, {} received | tool bodies: {} sent, {} received",
+        format_duration(elapsed),
+        tokens.input,
+        tokens.output,
+        tokens.cached,
+        format_bytes(api.sent),
+        format_bytes(api.received),
+        format_bytes(tools.sent),
+        format_bytes(tools.received),
+    );
+    if let Some(patch) = patch {
+        out.push_str(&format!(
+            "\nPatch totals: {} lines added, {} removed | files: {} added, {} changed, {} removed",
+            patch.lines_added,
+            patch.lines_removed,
+            patch.files_added,
+            patch.files_changed,
+            patch.files_removed,
+        ));
+    }
+    out
+}
+
+/// Print final accounting without contaminating a response or patch on stdout.
+pub fn footer(
+    elapsed: Duration,
+    steps: usize,
+    tokens: TokenTotals,
+    api: Traffic,
+    tools: Traffic,
+    patch: Option<PatchTotals>,
+) {
+    eprintln!(
+        "\n{}",
+        footer_text(elapsed, steps, tokens, api, tools, patch)
+    );
 }
 
 /// Format the response header and add any reported usage to `totals`.
@@ -404,6 +478,45 @@ mod tests {
             header(now, &Value::Null, 6, Duration::from_secs(45), &mut totals),
             "[2024-02-29 01:01:01 UTC | Step 6 in 45s | -/50 in (-/8 cached) -/15 out]"
         );
+    }
+
+    #[test]
+    fn session_footer() {
+        let tokens = TokenTotals {
+            input: 50,
+            cached: 8,
+            output: 15,
+        };
+        let api = Traffic {
+            sent: 1536,
+            received: 2048,
+        };
+        let tools = Traffic {
+            sent: 0,
+            received: 3072,
+        };
+        let patch = PatchTotals {
+            lines_added: 4,
+            lines_removed: 2,
+            files_added: 1,
+            files_changed: 2,
+            files_removed: 0,
+        };
+        assert_eq!(
+            footer_text(Duration::from_secs(65), 2, tokens, api, tools, Some(patch),),
+            "Session totals: 2 steps in 1m5s | tokens: 50 in, 15 out, 8 cached | \
+             API bodies: 1.5 KiB sent, 2.0 KiB received | tool bodies: 0 B sent, 3.0 KiB received\n\
+             Patch totals: 4 lines added, 2 removed | files: 1 added, 2 changed, 0 removed"
+        );
+        assert!(footer_text(
+            Duration::ZERO,
+            1,
+            TokenTotals::default(),
+            Traffic::default(),
+            Traffic::default(),
+            None,
+        )
+        .starts_with("Session totals: 1 step in 0s"));
     }
 
     #[test]

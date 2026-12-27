@@ -13,6 +13,7 @@ use std::{
     env,
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::{self, IsTerminal, Read},
+    time::Instant,
 };
 
 /// Names patchfiles and cache keys. Stability across releases is not required.
@@ -57,8 +58,22 @@ fn main() -> Result<()> {
     }
     let mut terminal = ui::Terminal::new();
     let model = |history: &[_], round, user: &mut dyn ui::User| api.request(history, round, user);
-    if let Err(e) = session.send(&prompt, &mut terminal, model) {
+    let started = Instant::now();
+    let result = session.send(&prompt, &mut terminal, model);
+    if let Err(e) = &result {
         ui::error(&format!("{e:#}"));
+    }
+    let session_totals = session.totals();
+    let (tokens, api_traffic) = api.totals();
+    ui::footer(
+        started.elapsed(),
+        session_totals.steps,
+        tokens,
+        api_traffic,
+        session_totals.tools,
+        session_totals.patch,
+    );
+    if result.is_err() {
         std::process::exit(1);
     }
     Ok(())

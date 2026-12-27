@@ -7,7 +7,7 @@ use crate::{
     config::Limits,
     net,
     paths::{locate, relative, resolve, walk, Hidden},
-    ui::Choice,
+    ui::{Choice, PatchTotals},
 };
 use anyhow::{ensure, Context, Result};
 use grep_regex::RegexMatcher;
@@ -239,6 +239,10 @@ pub struct Env<'a> {
     pub answers: &'a mut dyn Iterator<Item = String>,
     /// Asks what to do with a proposed patch.
     pub choose: &'a mut dyn FnMut(&str) -> Choice,
+    /// Body traffic from tools such as `get_url`.
+    pub traffic: &'a mut net::Traffic,
+    /// Set when a patch is applied, saved or printed.
+    pub patch: &'a mut Option<PatchTotals>,
 }
 
 /// The result for the model, and whether rig is done.
@@ -563,7 +567,9 @@ impl GetUrl {
             return Ok((out, false));
         }
         let mut buf = Vec::new();
-        net::read_capped(res.body_mut().as_reader(), limits.output_bytes, &mut buf)?;
+        let read = net::read_capped(res.body_mut().as_reader(), limits.output_bytes, &mut buf);
+        env.traffic.add_received(buf.len());
+        read?;
         let out = cap(
             String::from_utf8_lossy(&buf).into_owned(),
             limits.output_bytes,
@@ -642,6 +648,8 @@ pub mod testing {
         mut choose: impl FnMut(&str) -> Choice,
     ) -> Result<Reply> {
         let mut answers = std::iter::empty();
+        let mut traffic = net::Traffic::default();
+        let mut patch = None;
         let agent = net::agent(
             net::Timeouts {
                 global: Some(Duration::from_secs(limits.url_timeout_secs as u64)),
@@ -657,6 +665,8 @@ pub mod testing {
             agent: &agent,
             answers: &mut answers,
             choose: &mut choose,
+            traffic: &mut traffic,
+            patch: &mut patch,
         };
         Parsed::new(name, &args.to_string(), false, limits)?.run(&mut env)
     }

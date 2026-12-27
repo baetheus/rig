@@ -14,8 +14,15 @@ use std::{path::PathBuf, time::Duration};
 enum Outcome {
     /// One result per tool call. None means the model has finished.
     Continue(Vec<Value>),
-    /// A patch was applied or printed.
+    /// A patch was applied, saved or printed.
     Done,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SessionTotals {
+    pub steps: usize,
+    pub tools: net::Traffic,
+    pub patch: Option<ui::PatchTotals>,
 }
 
 pub struct Session {
@@ -24,6 +31,7 @@ pub struct Session {
     perms: perms::Perms,
     agent: ureq::Agent,
     history: Vec<Value>,
+    totals: SessionTotals,
 }
 
 impl Session {
@@ -50,7 +58,12 @@ impl Session {
             agent,
             config,
             root,
+            totals: SessionTotals::default(),
         }
+    }
+
+    pub fn totals(&self) -> SessionTotals {
+        self.totals
     }
 
     /// Send the prompt, then run tool calls until the model is done. `model`
@@ -76,6 +89,7 @@ impl Session {
                 );
             }
             round += 1;
+            self.totals.steps = round;
             let msg = model(&self.history, round, user)?;
             match self.answer(&msg, user) {
                 Outcome::Done => return Ok(()),
@@ -151,6 +165,8 @@ impl Session {
             agent: &self.agent,
             answers: &mut answers,
             choose: &mut choose,
+            traffic: &mut self.totals.tools,
+            patch: &mut self.totals.patch,
         };
 
         let mut results = Vec::new();
@@ -259,6 +275,7 @@ mod tests {
             .send("p", &mut user, |_, _, _| Ok(replies.next().unwrap()))
             .unwrap();
         assert!(user.choices.is_empty());
+        assert_eq!(session.totals.steps, 2);
         let results: Vec<&str> = session
             .history
             .iter()
@@ -288,6 +305,10 @@ mod tests {
             .send("p", &mut user, |_, _, _| Ok(replies.next().unwrap()))
             .unwrap();
         assert!(root.join("x").exists());
+        assert_eq!(session.totals.steps, 1);
+        let patch = session.totals.patch.expect("missing patch totals");
+        assert_eq!(patch.files_added, 1);
+        assert_eq!(patch.lines_added, 0);
     }
 
     #[test]

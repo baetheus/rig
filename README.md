@@ -72,7 +72,15 @@ arguments or stdin.
 - Failed requests are not retried, and reaching the `rounds` limit is an error.
 
 In either mode, commentary accompanying tool calls goes to stderr; stdout is
-reserved for the final answer or patch.
+reserved for the final answer or patch. A final session footer also goes to
+stderr, including after ordinary runtime errors. It reports elapsed time,
+steps, token totals, and separate API and tool HTTP body traffic. Applied,
+saved, and printed patches include line and file change totals. Startup and
+configuration errors that occur before a session starts have no footer.
+
+Traffic totals exclude headers and transport overhead. They count serialized
+request bodies submitted and response-body bytes actually read; API totals
+include retries and readable error responses.
 
 The system prompt is the same as in interactive mode, followed by a note on
 these limitations. Set `unattended_prompt` in a [config file](#configuration) to
@@ -215,7 +223,7 @@ the patch, and you choose what to do:
 
 - `y` applies it, and rig exits.
 - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching
-  your files.
+  your files, and rig exits.
 - `N` (the default) rejects it, with an optional message to the model.
 
 If an affected file has changed since the patch was made, nothing is written.

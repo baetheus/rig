@@ -101,6 +101,7 @@ pub struct Api {
     max_bytes: usize,
     error_chars: usize,
     tokens: ui::TokenTotals,
+    traffic: net::Traffic,
 }
 
 impl Api {
@@ -127,7 +128,12 @@ impl Api {
             max_bytes: limits.response_bytes,
             error_chars: limits.error_chars,
             tokens: ui::TokenTotals::default(),
+            traffic: net::Traffic::default(),
         }
+    }
+
+    pub fn totals(&self) -> (ui::TokenTotals, net::Traffic) {
+        (self.tokens, self.traffic)
     }
 
     /// Request the next message, offering to retry failures that may pass.
@@ -178,20 +184,29 @@ impl Api {
     }
 
     /// Send once and return the body of a successful response.
-    fn send(&self, url: &str, body: &Value) -> Result<Vec<u8>, Failure> {
-        let failed = |e: ureq::Error| Failure {
-            message: format!("request to {} failed: {e}", self.base),
+    fn send(&mut self, url: &str, body: &Value) -> Result<Vec<u8>, Failure> {
+        let body = serde_json::to_vec(body).map_err(|e| Failure {
+            message: format!("could not encode the request: {e}"),
+            transient: false,
+        })?;
+        // Count each attempt, even if the connection or response later fails.
+        self.traffic.add_sent(body.len());
+        let base = self.base.clone();
+        let failed = move |e: ureq::Error| Failure {
+            message: format!("request to {base} failed: {e}"),
             transient: timed_out(&e),
         };
         let mut request = self.agent.post(url).header("content-type", CONTENT_TYPE);
         if !self.key.is_empty() {
             request = request.header("authorization", format!("Bearer {}", self.key));
         }
-        let mut response = request.send_json(body).map_err(failed)?;
+        let mut response = request.send(body.as_slice()).map_err(&failed)?;
         let code = response.status().as_u16();
         // Read first, so a timeout isn't reported as invalid JSON.
         let mut bytes = Vec::new();
         let read = net::read_capped(response.body_mut().as_reader(), self.max_bytes, &mut bytes);
+        // Keep partial bodies from failed reads, and bodies from failed HTTP statuses.
+        self.traffic.add_received(bytes.len());
         // Shown even if reading failed, with whatever arrived.
         if self.verbose {
             let received: Vec<(&str, &[u8])> = response

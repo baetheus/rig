@@ -16,6 +16,23 @@ pub struct Timeouts {
     pub global: Option<Duration>,
 }
 
+/// HTTP body bytes submitted or read, excluding headers and transport overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub sent: u64,
+    pub received: u64,
+}
+
+impl Traffic {
+    pub fn add_sent(&mut self, bytes: usize) {
+        self.sent = self.sent.saturating_add(bytes as u64);
+    }
+
+    pub fn add_received(&mut self, bytes: usize) {
+        self.received = self.received.saturating_add(bytes as u64);
+    }
+}
+
 /// Build an agent that ignores proxy environment variables and never redirects.
 pub fn agent(timeouts: Timeouts, status_as_error: bool) -> Agent {
     Agent::config_builder()
@@ -137,6 +154,21 @@ mod tests {
         assert!(is_loopback("http://LOCALHOST:11434/v1"));
         assert!(!is_loopback("http://192.168.1.1"));
         assert!(!is_loopback("http://localhost.example.com"));
+    }
+
+    #[test]
+    fn traffic_accumulates_body_sizes() {
+        let mut traffic = Traffic::default();
+        traffic.add_sent(10);
+        traffic.add_sent(5);
+        traffic.add_received(20);
+        assert_eq!(
+            traffic,
+            Traffic {
+                sent: 15,
+                received: 20,
+            }
+        );
     }
 
     #[test]

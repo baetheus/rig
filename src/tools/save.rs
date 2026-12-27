@@ -43,7 +43,7 @@ pub(super) fn schema() -> Schema {
     ]});
     (
         "Save changes as a patchfile in .patches/ and ask the user to apply it. \
-         If the user applies it, the program exits, so include \
+         Applying, saving or printing the patch ends the program, so include \
          every change in one call and say anything the user needs to know before it. \
          Use one change per file: create a new file, remove a file, or modify one \
          with edits, a rename or both. Edits apply in order, and each old must \
@@ -284,32 +284,38 @@ fn store(root: &Path, patch: &str) -> Result<String> {
 
 impl Save {
     /// Build and check a patch, then do what the user chooses. rig is done if
-    /// the patch was applied or printed.
+    /// the patch was applied, saved or printed.
     pub(super) fn run(&self, env: &mut Env) -> Result<Reply> {
         let root = env.root;
         let subject = clean_subject(&self.subject);
         ensure!(!subject.is_empty(), "'subject' is empty");
         let changes = plan(root, env.hidden, env.limits, &self.changes)?;
         let model = env.model.replace(char::is_control, "");
-        let patch = format!(
-            "Subject: {subject}\nOrigin: rig:{model}\n\n{}",
-            render(&changes)
-        );
+        let (rendered, totals) = render(&changes);
+        let patch = format!("Subject: {subject}\nOrigin: rig:{model}\n\n{rendered}");
         let result = match (env.choose)(&patch) {
             Choice::Apply => {
                 apply(root, env.hidden, env.limits, &changes)
                     .context("could not apply the patch")?;
+                *env.patch = Some(totals);
                 ui::status("Patch applied.");
                 return Ok(("Patch applied.".into(), true));
             }
             Choice::Print => {
                 ui::print_patch(&patch).context("could not print the patch")?;
+                *env.patch = Some(totals);
                 return Ok(("Patch printed.".into(), true));
             }
             Choice::Save => {
                 let name = store(root, &patch)?;
+                *env.patch = Some(totals);
                 ui::status(&format!("Patch saved to {name}"));
-                format!("User saved the patch to {name} without applying it. Files are unchanged.")
+                return Ok((
+                    format!(
+                        "User saved the patch to {name} without applying it. Files are unchanged."
+                    ),
+                    true,
+                ));
             }
             Choice::Reject(why) if why.is_empty() => "User rejected the patch.".into(),
             Choice::Reject(why) => format!("User rejected the patch: {why}"),
@@ -318,24 +324,44 @@ impl Save {
     }
 }
 
-/// Format changes as a git-style patch.
-fn render(changes: &Changes) -> String {
+/// Count only hunk contents, not the `---` and `+++` file headers.
+fn changed_lines(diff: &str) -> (usize, usize) {
+    let mut in_hunk = false;
+    let (mut added, mut removed) = (0, 0);
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && line.starts_with('+') {
+            added += 1;
+        } else if in_hunk && line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Format changes as a git-style patch and total what they change.
+fn render(changes: &Changes) -> (String, ui::PatchTotals) {
     let formatter = PatchFormatter::new().suppress_blank_empty(false);
     let mut out = String::new();
+    let mut totals = ui::PatchTotals::default();
     for (path, change) in changes {
         let (mut from, mut to) = (format!("a/{path}"), format!("b/{path}"));
         let mut target = path;
         let (header, orig, new) = match change {
             Change::Create(content) => {
+                totals.files_added += 1;
                 from = "/dev/null".into();
                 ("new file mode 100644\n".to_string(), "", content.as_str())
             }
             Change::Remove { orig, executable } => {
+                totals.files_removed += 1;
                 to = "/dev/null".into();
                 let mode = if *executable { "100755" } else { "100644" };
                 (format!("deleted file mode {mode}\n"), orig.as_str(), "")
             }
             Change::Modify { orig, new, rename } => {
+                totals.files_changed += 1;
                 let mut header = String::new();
                 if let Some(renamed) = rename {
                     target = renamed;
@@ -355,9 +381,13 @@ fn render(changes: &Changes) -> String {
             .set_original_filename(from)
             .set_modified_filename(to);
         let patch = options.create_patch(orig, new);
-        out.push_str(&formatter.fmt_patch(&patch).to_string());
+        let rendered = formatter.fmt_patch(&patch).to_string();
+        let (added, removed) = changed_lines(&rendered);
+        totals.lines_added += added;
+        totals.lines_removed += removed;
+        out.push_str(&rendered);
     }
-    out
+    (out, totals)
 }
 
 /// New content written next to its destination, waiting to be moved there.
@@ -618,7 +648,17 @@ mod tests {
             ("moved".into(), modify("x\n", "x\n", Some("sub/moved"))),
             ("old".into(), modify("x\n", "y\n", Some("new"))),
         ]);
-        let patch = render(&changes);
+        let (patch, totals) = render(&changes);
+        assert_eq!(
+            totals,
+            ui::PatchTotals {
+                lines_added: 3,
+                lines_removed: 3,
+                files_added: 2,
+                files_changed: 3,
+                files_removed: 1,
+            }
+        );
         let mut read = 0;
         for file in PatchSet::parse(&patch, ParseOptions::gitdiff()) {
             let file = file.unwrap();
@@ -684,7 +724,7 @@ mod tests {
             shown = p.into();
             Choice::Save
         });
-        assert!(!saved.1);
+        assert!(saved.1);
         assert_eq!(fs::read_to_string(root.join("a b.sh")).unwrap(), "one\ntwo");
         let stored = fs::read_dir(root.join(".patches"))
             .unwrap()
