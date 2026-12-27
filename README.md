@@ -226,6 +226,11 @@ the patch, and you choose what to do:
   your files, and rig exits.
 - `N` (the default) rejects it, with an optional message to the model.
 
+Each edit replaces exact text. It must match once unless its optional `occurrence`
+selects a 1-based match. Edits apply in order. No-op edits, unchanged
+modifications, and empty change lists are allowed. Invalid edits are reported
+together with suggested corrections, and a rejected save writes nothing.
+
 If an affected file has changed since the patch was made, nothing is written.
 
 Add `.patches/` to your project's `.gitignore`.

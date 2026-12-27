@@ -180,7 +180,7 @@ impl Call {
             Self::Read(call) => call.error_description(error, root, hidden),
             Self::GetUrl(call) => call.error_description(error),
             Self::Ask(_) => explained("The question call could not be completed", error),
-            Self::Save(_) => explained("The save could not be completed", error),
+            Self::Save(_) => save::Save::error_description(error),
         }
     }
 }

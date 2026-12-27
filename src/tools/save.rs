@@ -6,14 +6,14 @@ use crate::{
     paths::{locate, resolve, Hidden},
     ui::{self, Choice},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use diffy::{DiffOptions, PatchFormatter};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt, fs,
     io::{self, Write},
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
@@ -29,8 +29,13 @@ pub(super) fn schema() -> Schema {
     let kind = |name: &str| json!({"type": "string", "enum": [name]});
     let edit = object(
         json!({
-            "old": text("Nonempty exact text to replace; it must match exactly once when this edit is applied"),
-            "new": text("Complete replacement for old; may be empty to delete the matched text")
+            "old": text("Exact text to replace; nonempty unless old equals new, which is a no-op"),
+            "new": text("Complete replacement for old; may be empty to delete the matched text"),
+            "occurrence": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional 1-based match to replace when old is repeated; omit to require exactly one match"
+            }
         }),
         &["old", "new"],
     );
@@ -58,7 +63,7 @@ pub(super) fn schema() -> Schema {
                 "edits": {
                     "type": "array",
                     "items": edit,
-                    "description": "Ordered exact string replacements; omit for a rename-only modification"
+                    "description": "Ordered exact replacements; omit for a rename-only or no-op modification"
                 }
             }),
             &["type", "path"]
@@ -67,18 +72,18 @@ pub(super) fn schema() -> Schema {
     (
         "Propose all requested file changes as one patch for review. Include every change \
          in this call, with one create, remove, or modify entry per affected file. For \
-         modify, edits are applied in order to the current file text; each nonempty old \
-         must match exactly once after preceding edits, and new replaces that match. A \
-         modification must include edits, a rename, or both and must produce a change. \
-         Applying, saving, or printing the patch ends the session, so explain assumptions \
-         and anything the user needs to know before calling. Rejection does not end the \
-         session and allows a corrected proposal.",
+         modify, edits are applied in order to the current file text. Without occurrence, \
+         old must match exactly once; occurrence selects a 1-based match. An edit where \
+         old equals new is a no-op. Empty edits, unchanged modifications, and an empty \
+         changes list are allowed. Applying, saving, or printing the patch ends the \
+         session, so explain assumptions and anything the user needs to know before \
+         calling. Rejection does not end the session and allows a corrected proposal.",
         json!({
             "subject": text("Short summary of the complete patch"),
             "changes": {
                 "type": "array",
                 "items": change,
-                "description": "Nonempty list of all file changes, with at most one entry per affected file"
+                "description": "All file changes, with at most one entry per affected file; may be empty"
             }
         }),
         &["subject", "changes"],
@@ -116,6 +121,7 @@ enum Request {
 struct Edit {
     old: String,
     new: String,
+    occurrence: Option<u64>,
 }
 
 /// A checked change to one file.
@@ -189,25 +195,141 @@ fn ensure_not_link(root: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_edits(path: &str, mut text: String, edits: &[Edit]) -> Result<String> {
-    for Edit { old, new } in edits {
-        ensure!(!old.is_empty(), "{path}: 'old' is empty");
-        let Some(pos) = text.find(old) else {
-            bail!("{path}: 'old' matched 0 times, need exactly 1");
-        };
-        // Start after the first character so overlapping matches are rejected too.
-        let next = pos + old.chars().next().unwrap().len_utf8();
-        if text[next..].contains(old) {
-            let hits = text
-                .char_indices()
-                .filter(|(i, _)| text[*i..].starts_with(old.as_str()))
-                .count();
-            bail!("{path}: 'old' matched {hits} times, need exactly 1");
-        }
-        text.replace_range(pos..pos + old.len(), new);
+#[derive(Debug)]
+struct EditFailure {
+    path: String,
+    old: String,
+    new: String,
+    reason: String,
+}
+
+#[derive(Debug)]
+struct EditFailures {
+    total: usize,
+    failures: Vec<EditFailure>,
+}
+
+/// A single-line, bounded representation suitable for an error summary.
+fn preview(text: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let mut chars = text.chars();
+    let mut shown: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        shown.push_str("..");
     }
-    ensure!(!text.contains('\0'), "{path}: binary content");
-    Ok(text)
+    format!("{shown:?}")
+}
+
+impl fmt::Display for EditFailures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} out of {} save changes have errors:",
+            self.failures.len(),
+            self.total
+        )?;
+        for (n, failure) in self.failures.iter().enumerate() {
+            write!(
+                f,
+                "\n  {}. edit {:?} from {} to {}\n     {}",
+                n + 1,
+                failure.path,
+                failure.old,
+                failure.new,
+                failure.reason
+            )?;
+        }
+        write!(
+            f,
+            "\nSuggestion: Correct the listed edits and resubmit the complete save; no files were changed."
+        )
+    }
+}
+
+impl std::error::Error for EditFailures {}
+
+fn match_lines(text: &str, matches: &[usize]) -> String {
+    let mut lines: Vec<String> = matches
+        .iter()
+        .take(8)
+        .map(|pos| (text[..*pos].bytes().filter(|byte| *byte == b'\n').count() + 1).to_string())
+        .collect();
+    if matches.len() > 8 {
+        lines.push("...".into());
+    }
+    lines.join(", ")
+}
+
+/// Apply what can be applied, collecting every rejection for one useful retry.
+fn apply_edits(path: &str, mut text: String, edits: &[Edit]) -> (String, Vec<EditFailure>) {
+    let mut failures = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let number = index + 1;
+        let failure = |reason: String| EditFailure {
+            path: path.into(),
+            old: preview(&edit.old),
+            new: preview(&edit.new),
+            reason,
+        };
+        if edit.occurrence == Some(0) {
+            failures.push(failure(format!(
+                "Edit {number}: `occurrence` must be at least 1. Use a 1-based match number or omit it."
+            )));
+            continue;
+        }
+        // A no-op needs no anchor and cannot make the file binary.
+        if edit.old == edit.new {
+            continue;
+        }
+        if edit.old.is_empty() {
+            failures.push(failure(format!(
+                "Edit {number}: `old` is empty. Replace a nonempty exact anchor, putting any insertion around that anchor in `new`."
+            )));
+            continue;
+        }
+        if edit.new.contains('\0') {
+            failures.push(failure(format!(
+                "Edit {number}: `new` contains a NUL byte. Remove it; modified files must remain NUL-free UTF-8 text."
+            )));
+            continue;
+        }
+        // char_indices includes overlapping matches and keeps every position on a UTF-8 boundary.
+        let matches: Vec<usize> = text
+            .char_indices()
+            .filter(|(i, _)| text[*i..].starts_with(edit.old.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        let pos = if matches.is_empty() {
+            failures.push(failure(format!(
+                "Edit {number}: `old` matched 0 times after earlier successful edits. Re-read the file and copy `old` exactly, including whitespace."
+            )));
+            continue;
+        } else if let Some(occurrence) = edit.occurrence {
+            let selected = usize::try_from(occurrence - 1).unwrap_or(usize::MAX);
+            let Some(&pos) = matches.get(selected) else {
+                let noun = if matches.len() == 1 { "time" } else { "times" };
+                failures.push(failure(format!(
+                    "Edit {number}: `occurrence` is {occurrence}, but `old` matched only {} {noun} at lines {}. Choose a value from 1 to {}.",
+                    matches.len(),
+                    match_lines(&text, &matches),
+                    matches.len()
+                )));
+                continue;
+            };
+            pos
+        } else if matches.len() != 1 {
+            failures.push(failure(format!(
+                "Edit {number}: `old` matched {} times at lines {}; without `occurrence`, it must match exactly once. Add surrounding context to `old`, or set `occurrence` to the 1-based match to replace.",
+                matches.len(),
+                match_lines(&text, &matches)
+            )));
+            continue;
+        } else {
+            matches[0]
+        };
+        text.replace_range(pos..pos + edit.old.len(), &edit.new);
+    }
+    (text, failures)
 }
 
 /// Work out what would change, without writing anything.
@@ -218,6 +340,14 @@ fn plan(
     requests: &[Request],
 ) -> Result<Changes> {
     let mut changes = Changes::new();
+    let total_edits: usize = requests
+        .iter()
+        .map(|request| match request {
+            Request::Modify { edits, .. } => edits.len(),
+            _ => 0,
+        })
+        .sum();
+    let mut edit_failures = Vec::new();
     // Every path that is changed or renamed to, so no two changes can collide.
     let mut taken = BTreeSet::new();
     for request in requests {
@@ -242,7 +372,8 @@ fn plan(
             } => {
                 let key = patch_key(root, hidden, path)?;
                 let orig = read_original(root, &key, limits)?;
-                let new = apply_edits(path, orig.clone(), edits)?;
+                let (new, mut failures) = apply_edits(path, orig.clone(), edits);
+                edit_failures.append(&mut failures);
                 let rename = match rename {
                     Some(to) => {
                         ensure_not_link(root, path)?;
@@ -253,14 +384,25 @@ fn plan(
                     }
                     None => None,
                 };
-                ensure!(rename.is_some() || orig != new, "{path}: no changes");
                 (key, Change::Modify { orig, new, rename })
             }
         };
         ensure!(taken.insert(key.clone()), "{key}: more than one change");
-        changes.insert(key, change);
+        let noop = matches!(
+            &change,
+            Change::Modify { orig, new, rename: None } if orig == new
+        );
+        if !noop {
+            changes.insert(key, change);
+        }
     }
-    ensure!(!changes.is_empty(), "no changes");
+    if !edit_failures.is_empty() {
+        return Err(EditFailures {
+            total: total_edits,
+            failures: edit_failures,
+        }
+        .into());
+    }
     Ok(changes)
 }
 
@@ -314,6 +456,14 @@ fn store(root: &Path, patch: &str) -> Result<String> {
 }
 
 impl Save {
+    pub(super) fn error_description(error: &anyhow::Error) -> String {
+        if error.downcast_ref::<EditFailures>().is_some() {
+            error.to_string()
+        } else {
+            super::explained("The save could not be completed", error)
+        }
+    }
+
     /// Build and check a patch, then do what the user chooses. rig is done if
     /// the patch was applied, saved or printed.
     pub(super) fn run(&self, env: &mut Env) -> Result<Reply> {
@@ -575,10 +725,8 @@ mod tests {
     fn conflicting_changes_are_refused() {
         let (_tmp, root) = project(&[("f", "a\n"), ("g", "a\n")]);
         for changes in [
-            json!([]),
             json!([{"type": "create", "path": "f", "content": ""}]),
             json!([{"type": "remove", "path": "missing"}]),
-            json!([{"type": "modify", "path": "f"}]),
             json!([{"type": "modify", "path": "f", "rename": "g"}]),
             json!([{"type": "remove", "path": "f"}, {"type": "remove", "path": "f"}]),
             json!([{"type": "modify", "path": "f", "rename": "h"},
@@ -611,20 +759,101 @@ mod tests {
     }
 
     #[test]
-    fn edits_reject_overlapping_matches() {
+    fn occurrences_select_overlapping_matches() {
         let edits = [Edit {
             old: "aba".into(),
             new: "x".into(),
+            occurrence: None,
         }];
-        let error = apply_edits("f", "ababa".into(), &edits)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("matched 2 times"), "{error}");
+        let (unchanged, errors) = apply_edits("f", "ababa".into(), &edits);
+        assert_eq!(unchanged, "ababa");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].reason.contains("matched 2 times"));
+
+        let edits = [Edit {
+            occurrence: Some(2),
+            new: edits[0].new.clone(),
+            old: edits[0].old.clone(),
+        }];
+        let (changed, errors) = apply_edits("f", "ababa".into(), &edits);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(changed, "abx");
+
         let edits = [Edit {
             old: "one".into(),
             new: "two".into(),
+            occurrence: None,
         }];
-        assert_eq!(apply_edits("f", "one".into(), &edits).unwrap(), "two");
+        let (changed, errors) = apply_edits("f", "one".into(), &edits);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(changed, "two");
+    }
+
+    #[test]
+    fn empty_changes_and_noop_edits_are_allowed() {
+        let (_tmp, root) = project(&[("f", "same\n")]);
+        for args in [
+            json!({"subject": "empty", "changes": []}),
+            json!({"subject": "empty edits", "changes": [
+                {"type": "modify", "path": "f", "edits": []}
+            ]}),
+            json!({"subject": "noops", "changes": [
+                {"type": "modify", "path": "f", "edits": [
+                    {"old": "", "new": ""},
+                    {"old": "missing", "new": "missing", "occurrence": 99}
+                ]}
+            ]}),
+        ] {
+            assert_eq!(
+                propose(&root, &args, |_| Choice::Apply),
+                ("Patch applied.".into(), true)
+            );
+            assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "same\n");
+        }
+    }
+
+    #[test]
+    fn edit_errors_are_aggregated_and_explained() {
+        let (_tmp, root) = project(&[("f", "same\nsame\n"), ("g", "x\n")]);
+        let requests = Vec::<Request>::deserialize(&json!([
+            {"type": "modify", "path": "f", "edits": [
+                {"old": "same", "new": "different"},
+                {"old": "absent", "new": "other"},
+                {"old": "same", "new": "same"},
+                {"old": "same", "new": "last", "occurrence": 3}
+            ]},
+            {"type": "modify", "path": "g", "edits": [
+                {"old": "", "new": "x"}
+            ]}
+        ]))
+        .unwrap();
+        let error = plan(&root, &Hidden::default(), &Limits::default(), &requests).unwrap_err();
+        let shown = error.to_string();
+        for expected in [
+            "4 out of 5 save changes have errors:",
+            "  1. edit \"f\" from \"same\" to \"different\"",
+            "matched 2 times at lines 1, 2",
+            "set `occurrence`",
+            "  2. edit \"f\" from \"absent\" to \"other\"",
+            "matched 0 times",
+            "  3. edit \"f\" from \"same\" to \"last\"",
+            "`occurrence` is 3",
+            "  4. edit \"g\" from \"\" to \"x\"",
+            "`old` is empty",
+            "Suggestion: Correct the listed edits and resubmit the complete save; no files were changed.",
+        ] {
+            assert!(shown.contains(expected), "missing {expected:?} in {shown}");
+        }
+        assert_eq!(Save::error_description(&error), shown);
+    }
+
+    #[test]
+    fn edit_previews_are_bounded_and_single_line() {
+        assert_eq!(preview("a\nb"), "\"a\\nb\"");
+        assert_eq!(
+            preview(&"x".repeat(49)),
+            format!("{:?}", "x".repeat(48) + "..")
+        );
     }
 
     #[test]
