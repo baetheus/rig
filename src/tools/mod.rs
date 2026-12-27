@@ -86,17 +86,9 @@ pub const TOOLS: &[Tool] = &[
         name: "get_url",
         help: "Fetch an http(s) URL",
         gate: Gate::Always,
-        unattended: true,
+        unattended: false,
         schema: get_url_schema,
         parse: parse::<GetUrl>,
-    },
-    Tool {
-        name: "save",
-        help: "Propose a patch; you choose what to do",
-        gate: Gate::Free,
-        unattended: true,
-        schema: save::schema,
-        parse: parse::<save::Save>,
     },
     Tool {
         name: "ask",
@@ -105,6 +97,14 @@ pub const TOOLS: &[Tool] = &[
         unattended: false,
         schema: ask_schema,
         parse: parse::<Ask>,
+    },
+    Tool {
+        name: "save",
+        help: "Propose a patch; you choose what to do",
+        gate: Gate::Free,
+        unattended: true,
+        schema: save::schema,
+        parse: parse::<save::Save>,
     },
 ];
 

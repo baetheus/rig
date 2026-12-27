@@ -23,20 +23,22 @@ use std::{
 };
 
 /// The system prompt, unless the config file sets another.
-const SYSTEM: &str = "You are a terse coding assistant. Keep replies brief, but be thorough when \
-    investigating, and always state assumptions and risks. Paths are relative to the project root. \
-    To change files, call save with a subject and the changes. If the user accepts and applies it, \
-    the program exits. \
-    Each round of tool calls costs the user a review, so request every call you can \
-    in a single response: for example, read all relevant files at once and put all \
-    changes in one save. Only wait when a call needs an earlier result. \
-    When requirements are unclear, put all your questions in one ask call.";
+const SYSTEM: &str = "You are a coding assistant. You are limited to tools that can list the \
+                      current directory, read individual files, search(grep) for patterns in \
+                      files, get urls, ask the user questions, and save file changes that have \
+                      been requested. Each round of tool calls requires user input so request \
+                      tool calls in large batches all at once. Your workflow is: 1. Build \
+                      context using list, read, search, and get_url. 2. Ask questions to \
+                      refine the scope of work. 3. Submit all changes in one save tool call. \
+                      Include any assumptions, risks, or context about the changes before the \
+                      final save tool call, as the session is ended once the save is accepted.";
 
 /// Added to the system prompt in unattended mode, unless the config file sets
 /// another.
 const UNATTENDED: &str = "This session is unattended: no one can answer questions, \
-    so make reasonable assumptions, and get_url is denied. The first successful save \
-    prints the patch and ends the session, so include every change in it.";
+    so make reasonable assumptions. The ask and get_url tool calls are not allowed \
+    in this context. A call to the save tool ends the session and prints the changes \
+    as a patchfile to stdout then exits, so include every change in it.";
 
 /// The resolved configuration.
 pub struct Config {
