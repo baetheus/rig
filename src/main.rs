@@ -56,9 +56,7 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let mut terminal = ui::Terminal::new();
-    let model = |history: &[_], round, user: &mut dyn ui::User| {
-        api.request(history, round, user)
-    };
+    let model = |history: &[_], round, user: &mut dyn ui::User| api.request(history, round, user);
     if let Err(e) = session.send(&prompt, &mut terminal, model) {
         ui::error(&format!("{e:#}"));
         std::process::exit(1);

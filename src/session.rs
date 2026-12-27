@@ -28,7 +28,11 @@ pub struct Session {
 
 impl Session {
     pub fn new(config: Config, root: PathBuf) -> Self {
-        let mut system = config.system_prompt.as_deref().unwrap_or(SYSTEM).to_string();
+        let mut system = config
+            .system_prompt
+            .as_deref()
+            .unwrap_or(SYSTEM)
+            .to_string();
         if config.mode.unattended {
             let addition = config.unattended_prompt.as_deref().unwrap_or(UNATTENDED);
             system = format!("{system}\n\n{addition}");
@@ -152,8 +156,7 @@ impl Session {
         let mut results = Vec::new();
         for (index, (call, parsed)) in calls.iter().zip(parsed).enumerate() {
             let out = parsed.and_then(|parsed| {
-                let allowed =
-                    parsed.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
+                let allowed = parsed.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
                 if allowed {
                     parsed.run(&mut env)
                 } else if unattended {

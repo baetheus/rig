@@ -297,7 +297,8 @@ impl Save {
         );
         let result = match (env.choose)(&patch) {
             Choice::Apply => {
-                apply(root, env.hidden, env.limits, &changes).context("could not apply the patch")?;
+                apply(root, env.hidden, env.limits, &changes)
+                    .context("could not apply the patch")?;
                 ui::status("Patch applied.");
                 return Ok(("Patch applied.".into(), true));
             }

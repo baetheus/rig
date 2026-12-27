@@ -191,11 +191,7 @@ impl Api {
         let code = response.status().as_u16();
         // Read first, so a timeout isn't reported as invalid JSON.
         let mut bytes = Vec::new();
-        let read = net::read_capped(
-            response.body_mut().as_reader(),
-            self.max_bytes,
-            &mut bytes,
-        );
+        let read = net::read_capped(response.body_mut().as_reader(), self.max_bytes, &mut bytes);
         // Shown even if reading failed, with whatever arrived.
         if self.verbose {
             let received: Vec<(&str, &[u8])> = response
@@ -206,11 +202,9 @@ impl Api {
             let status = format!("< {:?} {}", response.version(), response.status());
             ui::http(&status, &received, &bytes);
         }
-        if let Some(failure) = status_failure(
-            code,
-            &String::from_utf8_lossy(&bytes),
-            self.error_chars,
-        ) {
+        if let Some(failure) =
+            status_failure(code, &String::from_utf8_lossy(&bytes), self.error_chars)
+        {
             return Err(failure);
         }
         read.map_err(|e| failed(e.into()))?;

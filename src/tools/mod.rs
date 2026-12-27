@@ -487,8 +487,8 @@ impl ReadFile {
         let end = (self
             .end
             .map_or(total, |e| usize::try_from(e).unwrap_or(usize::MAX)))
-            .min(total)
-            .min(start.saturating_add(limits.read_lines - 1));
+        .min(total)
+        .min(start.saturating_add(limits.read_lines - 1));
         if start > end {
             let out = format!("[no lines in that range; the file has {total}]");
             return Ok((out, false));
@@ -532,8 +532,13 @@ struct GetUrl {
 impl GetUrl {
     fn check(&self, _: &Limits) -> Result<()> {
         ensure!(
-            self.url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-                || self.url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")),
+            self.url
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || self
+                    .url
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://")),
             "http(s) only"
         );
         Ok(())
@@ -718,5 +723,4 @@ mod tests {
         )
         .is_ok());
     }
-
 }

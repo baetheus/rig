@@ -4,23 +4,23 @@
 mod help;
 mod limits;
 
+use help::after_help;
 pub use help::help;
 pub use limits::{LimitOverrides, Limits};
-use help::after_help;
 
 use crate::{net, paths::Hidden, ui};
 use anyhow::{anyhow, ensure, Result};
 use clap::{builder::NonEmptyStringValueParser, Args, Parser};
 use serde::Deserialize;
 use std::{
-    env,
-    fs,
+    env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
 /// The system prompt, unless the config file sets another.
-pub(crate) const SYSTEM: &str = "You are a coding assistant. You are limited to tools that can list the \
+pub(crate) const SYSTEM: &str =
+    "You are a coding assistant. You are limited to tools that can list the \
                       current directory, read individual files, search(grep) for patterns in \
                       files, get urls, ask the user questions, and save file changes that have \
                       been requested. Each round of tool calls requires user input so request \
@@ -249,8 +249,7 @@ pub fn load() -> Result<(Config, String)> {
     check_transport(&base_url, &api_key)?;
     let limits = Limits::resolve(cli.limits, file.limits);
     let extra_hidden = file.hidden_files.unwrap_or_default();
-    let mut hidden_files =
-        Hidden::new(&extra_hidden).map_err(|e| anyhow!("hidden_files: {e}"))?;
+    let mut hidden_files = Hidden::new(&extra_hidden).map_err(|e| anyhow!("hidden_files: {e}"))?;
     if let Some(path) = &path {
         hidden_files.hide_config(path.clone());
     }

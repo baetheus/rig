@@ -39,8 +39,11 @@ pub fn read_capped(reader: impl Read, limit: usize, out: &mut Vec<u8>) -> io::Re
 /// Only the official OpenAI HTTPS endpoint receives its provider-specific key.
 pub fn is_openai(url: &str) -> bool {
     url.parse::<Uri>().is_ok_and(|uri| {
-        uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https"))
-            && uri.host().is_some_and(|h| h.eq_ignore_ascii_case("api.openai.com"))
+        uri.scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            && uri
+                .host()
+                .is_some_and(|h| h.eq_ignore_ascii_case("api.openai.com"))
             && uri.port_u16().is_none_or(|port| port == 443)
     })
 }
