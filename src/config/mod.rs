@@ -37,6 +37,9 @@ pub(crate) const UNATTENDED: &str = "This session is unattended: no one can answ
     in this context. A call to the save tool ends the session and prints the changes \
     as a patchfile to stdout then exits, so include every change in it.";
 
+/// The interactive patch pager when no option overrides it.
+pub(crate) const DEFAULT_PAGER: &str = "less -FRXK --mouse";
+
 /// The resolved configuration.
 #[derive(Default)]
 pub struct Config {
@@ -47,6 +50,8 @@ pub struct Config {
     pub system_prompt: Option<String>,
     /// Follows the system prompt in unattended mode.
     pub unattended_prompt: Option<String>,
+    /// Shell command used to display patches in interactive mode.
+    pub pager: String,
     pub hidden_files: Hidden,
     /// What the config file added to the hidden files.
     pub extra_hidden: Vec<String>,
@@ -122,6 +127,9 @@ pub struct Cli {
     /// Read options from this config file
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Pager command for interactive patch review [default: less -FRXK --mouse]
+    #[arg(long, value_name = "COMMAND", value_parser = NonEmptyStringValueParser::new())]
+    pager: Option<String>,
     #[command(flatten, next_help_heading = "Limits")]
     limits: LimitOverrides,
     #[command(flatten)]
@@ -137,6 +145,7 @@ pub struct Cli {
 struct Settings {
     system_prompt: Option<String>,
     unattended_prompt: Option<String>,
+    pager: Option<String>,
     hidden_files: Option<Vec<String>>,
     gateway: Gateway,
     limits: LimitOverrides,
@@ -175,6 +184,7 @@ fn parse_file(text: &str) -> Result<Settings> {
         &mut settings.gateway.api_key,
         &mut settings.system_prompt,
         &mut settings.unattended_prompt,
+        &mut settings.pager,
     ] {
         *value = value.take().filter(|v| !v.trim().is_empty());
     }
@@ -221,6 +231,15 @@ fn check_transport(base_url: &str, api_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the pager like the gateway options: flag, variable, file, default.
+fn resolve_pager(flag: Option<String>, var: Option<String>, file: Option<String>) -> String {
+    [flag, var, file]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PAGER.into())
+}
+
 /// Combine the flags, the environment, the config file and the defaults. Also
 /// returns the prompt from the arguments.
 pub fn load() -> Result<(Config, String)> {
@@ -247,6 +266,7 @@ pub fn load() -> Result<(Config, String)> {
     let base_url = gateway.base_url.unwrap_or_default();
     let api_key = gateway.api_key.unwrap_or_default();
     check_transport(&base_url, &api_key)?;
+    let pager = resolve_pager(cli.pager, env::var("RIG_PAGER").ok(), file.pager);
     let limits = Limits::resolve(cli.limits, file.limits);
     let extra_hidden = file.hidden_files.unwrap_or_default();
     let mut hidden_files = Hidden::new(&extra_hidden).map_err(|e| anyhow!("hidden_files: {e}"))?;
@@ -259,6 +279,7 @@ pub fn load() -> Result<(Config, String)> {
         api_key,
         system_prompt: file.system_prompt,
         unattended_prompt: file.unattended_prompt,
+        pager,
         hidden_files,
         extra_hidden,
         file: path,
@@ -338,6 +359,9 @@ mod tests {
         for text in [
             "--base-url <URL>",
             "--config <FILE>",
+            "--pager <COMMAND>",
+            "pager = \"..\"",
+            "RIG_PAGER",
             "base_url = \"..\"",
             "--rounds <N>",
             "[default: 40]",
@@ -365,6 +389,10 @@ mod tests {
         let settings = parse_file(example.unwrap()).unwrap();
         assert!(settings.system_prompt.is_none());
         assert!(settings.unattended_prompt.is_none());
+        assert_eq!(
+            resolve_pager(None, None, settings.pager.clone()),
+            DEFAULT_PAGER
+        );
         assert_eq!(settings.hidden_files, Some(Vec::new()));
         assert_eq!(
             Limits::resolve(LimitOverrides::default(), settings.limits),
@@ -380,6 +408,23 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn pager_flags_then_variables_then_the_file() {
+        let value = |text: &str| Some(text.to_string());
+        assert_eq!(
+            resolve_pager(value("flag"), value("variable"), value("file")),
+            "flag"
+        );
+        assert_eq!(
+            resolve_pager(None, value("variable"), value("file")),
+            "variable"
+        );
+        assert_eq!(resolve_pager(None, None, value("file")), "file");
+        assert_eq!(resolve_pager(None, value("  "), None), DEFAULT_PAGER);
+        let cli = Cli::try_parse_from(["rig", "--pager", "less -X", "prompt"]).unwrap();
+        assert_eq!(cli.pager.as_deref(), Some("less -X"));
     }
 
     #[test]

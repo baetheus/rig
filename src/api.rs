@@ -266,7 +266,7 @@ mod tests {
         fn ask(&mut self, _: &[String]) -> Vec<String> {
             unreachable!()
         }
-        fn choose(&mut self, _: &str) -> Choice {
+        fn choose(&mut self, _: &str, _: &str) -> Choice {
             unreachable!()
         }
     }

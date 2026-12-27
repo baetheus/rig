@@ -160,7 +160,7 @@ impl Session {
             if unattended {
                 Choice::Print
             } else {
-                user.choose(patch)
+                user.choose(patch, &self.config.pager)
             }
         };
         let mut env = tools::Env {
@@ -264,7 +264,7 @@ mod tests {
         fn ask(&mut self, questions: &[String]) -> Vec<String> {
             questions.iter().map(|q| format!("re {q}")).collect()
         }
-        fn choose(&mut self, _: &str) -> Choice {
+        fn choose(&mut self, _: &str, _: &str) -> Choice {
             Choice::Apply
         }
     }

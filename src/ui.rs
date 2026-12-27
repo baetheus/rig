@@ -1,14 +1,17 @@
 //! Everything shown to the user, and everything asked of them.
 
 use crate::{
-    config::Config,
+    config::{Config, DEFAULT_PAGER},
     net::{self, Traffic},
 };
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     fs,
     io::{self, BufRead, IsTerminal, Write},
+    os::fd::AsFd,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -80,11 +83,60 @@ impl Default for Terminal {
     }
 }
 
+/// Send a cleaned patch to a shell pager, with its output on stderr so stdout
+/// remains reserved for the final response or unattended patch.
+fn page(pager: &str, patch: &str) -> Result<()> {
+    let output = io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("could not duplicate stderr for the pager")?;
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(pager)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(output))
+        .spawn()
+        .with_context(|| format!("could not start pager {pager:?}"))?;
+    let mut input = child.stdin.take().context("pager stdin was not captured")?;
+    let written = input.write_all(clean(patch).as_bytes());
+    drop(input);
+    let status = child.wait().context("could not wait for the pager")?;
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            return Err(error).context("could not send the patch to the pager");
+        }
+        _ => {}
+    }
+    ensure!(status.success(), "pager exited with {status}");
+    Ok(())
+}
+
+/// View first, then allow viewing again without rebuilding the patch.
+fn choose_patch(mut read: impl FnMut(&str) -> Option<String>, mut view: impl FnMut()) -> Choice {
+    view();
+    loop {
+        let Some(answer) = read("Apply? [y]es / [s]ave patchfile only / [v]iew / [N]o: ") else {
+            return Choice::Reject("no one was available to confirm it".into());
+        };
+        match answer.trim().to_lowercase().as_str() {
+            "y" => return Choice::Apply,
+            "s" => return Choice::Save,
+            "v" => view(),
+            "n" | "" => {
+                return Choice::Reject(
+                    read("Message to the assistant (optional): ").unwrap_or_default(),
+                );
+            }
+            _ => eprintln!("Enter y, s, v or N."),
+        }
+    }
+}
+
 /// Whoever answers the prompts of a session. Tests script the answers.
 pub trait User {
     fn choice(&mut self, prompt: &str) -> String;
     fn ask(&mut self, questions: &[String]) -> Vec<String>;
-    fn choose(&mut self, patch: &str) -> Choice;
+    fn choose(&mut self, patch: &str, pager: &str) -> Choice;
 }
 
 impl User for Terminal {
@@ -96,20 +148,23 @@ impl User for Terminal {
         ask_with(questions, |prompt| self.read_answer(prompt))
     }
 
-    fn choose(&mut self, patch: &str) -> Choice {
-        eprintln!("\n{}", clean(patch));
-        // With no one to ask, write nothing.
-        let Some(answer) = self.read_answer("Apply? [y]es / [s]ave patchfile only / [N]o: ") else {
-            return Choice::Reject("no one was available to confirm it".into());
+    fn choose(&mut self, patch: &str, pager: &str) -> Choice {
+        let pager = if pager.trim().is_empty() {
+            DEFAULT_PAGER
+        } else {
+            pager
         };
-        match answer.to_lowercase().as_str() {
-            "y" => Choice::Apply,
-            "s" => Choice::Save,
-            _ => Choice::Reject(
-                self.read_answer("Message to the assistant (optional): ")
-                    .unwrap_or_default(),
-            ),
-        }
+        choose_patch(
+            |prompt| self.read_answer(prompt),
+            || {
+                if let Err(error) = page(pager, patch) {
+                    warning(&format!(
+                        "pager error: {error:#}; showing the patch directly instead"
+                    ));
+                    eprintln!("\n{}", clean(patch));
+                }
+            },
+        )
     }
 }
 
@@ -504,6 +559,32 @@ mod tests {
         let auth = api_error(401, "", 500);
         assert!(auth.contains("401 (Unauthorized)"));
         assert!(auth.contains("Check the API key"));
+    }
+
+    #[test]
+    fn patches_can_be_viewed_again_before_deciding() {
+        let mut answers = ["v", "invalid", "v", "s"].into_iter();
+        let mut views = 0;
+        let choice = choose_patch(|_| answers.next().map(str::to_string), || views += 1);
+        assert!(matches!(choice, Choice::Save));
+        assert_eq!(views, 3);
+
+        let mut answers = ["", "change it"].into_iter();
+        let choice = choose_patch(|_| answers.next().map(str::to_string), || {});
+        let Choice::Reject(message) = choice else {
+            panic!("empty answer did not reject the patch");
+        };
+        assert_eq!(message, "change it");
+    }
+
+    #[test]
+    fn custom_pagers_receive_a_clean_patch_on_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("patch");
+        let pager = format!("cat > {}", output.display());
+        page(&pager, "a\x1b\r\nb").unwrap();
+        assert_eq!(fs::read_to_string(output).unwrap(), "a\\u{1b}\nb");
+        assert!(page("exit 7", "patch").is_err());
     }
 
     #[test]

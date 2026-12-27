@@ -16,9 +16,12 @@ const NOTES: &str = "
     files, system prompt and prompt. Each response starts with its UTC time,
     step number, elapsed time and token counts, followed by the chat text.
     Chat text that comes with tool calls goes to stderr in either mode.
-    When shown a patch, you choose: y (apply), s (save patchfile without
-    applying) or N (reject, with an optional message). After a patch is applied,
-    the program exits. rig writes no other files.
+    A patch opens in a pager (default: less -FRXK --mouse). Its command comes
+    from --pager, RIG_PAGER or pager in the config file, in that priority order,
+    and runs through sh -c with the patch on stdin. After leaving the pager,
+    choose y (apply), s (save patchfile without applying), v (view again) or N
+    (reject, with an optional message). If the pager fails, rig prints the patch
+    instead. Applying or saving a patch ends the run. rig writes no other files.
 
     If a request to the model times out, or gets HTTP 408, 429 or 5xx, rig offers to
     retry it. At the rounds limit, rig asks whether to continue.
@@ -66,6 +69,10 @@ pub(super) fn after_help() -> String {
         "unattended_prompt = \"..\"",
         "Replaces the built-in unattended addition",
     );
+    let pager = row(
+        "pager = \"..\"",
+        "Interactive patch pager; also --pager or RIG_PAGER",
+    );
     let hidden = row(
         "hidden_files = [\"..\"]",
         "More files and globs to hide from tools",
@@ -81,10 +88,10 @@ pub(super) fn after_help() -> String {
         .collect();
     format!(
         "CONFIGURATION:\n    \
-         Options are read from flags, then RIG_MODEL, RIG_BASE_URL and RIG_API_KEY,\n    \
-         then the --config file. No file is read without --config.\n    \
+         Options are read from flags, then RIG_MODEL, RIG_BASE_URL, RIG_API_KEY\n    \
+         and RIG_PAGER, then the --config file. No file is read without --config.\n    \
          model and base_url are required.\n\n\
-         {system}{unattended}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}\n    \
+         {system}{unattended}{pager}{hidden}\n    [gateway]\n{gateway}\n    [limits]\n{limits}\n    \
          A base_url from the config file is refused when the API key comes from\n    \
          --api-key or RIG_API_KEY. A key is only sent over plain http:// to this\n    \
          machine. --api-key is visible in shell history and process listings.\n\n    \

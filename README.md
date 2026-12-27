@@ -29,6 +29,7 @@ rig [OPTIONS] [PROMPT]...
 | `-u`, `--base-url <URL>` | API base URL |
 | `-k`, `--api-key <KEY>` | API key (visible in shell history and process listings) |
 | `-c`, `--config <FILE>` | Read options from this [config file](#configuration) |
+| `--pager <COMMAND>` | Pager for interactive patch review |
 | `--rounds <N>`, `--read-lines <N>`, … | Change a [limit](#limits) |
 | `-U`, `--unattended` | Run [without asking anything](#unattended-mode) |
 | `-v`, `--verbose` | Print API [request and response](#verbose-output) headers and bodies to stderr |
@@ -108,6 +109,7 @@ priority over variables, and variables over the file.
 | `RIG_MODEL` | `--model` |
 | `RIG_BASE_URL` | `--base-url` |
 | `RIG_API_KEY` | `--api-key`, without appearing in shell history or process listings |
+| `RIG_PAGER` | `--pager` |
 
 A config file is only read when you name it with `--config <FILE>`. Nothing is
 loaded from the project by default. rig does not read `.env` files itself; this
@@ -117,6 +119,7 @@ repository's `nix develop` shell loads one into the environment.
 | --- | --- |
 | `system_prompt` | Optional; replaces the built-in system prompt. Goes before the tables |
 | `unattended_prompt` | Optional; replaces the built-in note added to the system prompt in [unattended mode](#unattended-mode). Goes before the tables |
+| `pager` | Optional; shell command for interactive patch review. Goes before the tables |
 | `hidden_files` | Optional; more [files to hide](#hidden-files) from the tools. Goes before the tables |
 | `[gateway]` `model` | Required unless set by flag or variable |
 | `[gateway]` `base_url` | Required unless set by flag or variable |
@@ -128,6 +131,7 @@ Empty strings count as unset. Here is every option with its default:
 ```toml
 # system_prompt = "..."
 # unattended_prompt = "..."
+pager = "less -FRXK --mouse"
 hidden_files = []  # added to the default hidden files
 
 [gateway]
@@ -218,13 +222,21 @@ target shown in the table. They are never written to disk.
 
 ## How edits work
 
-The model calls `save` to create, remove, modify or rename files. rig shows you
-the patch, and you choose what to do:
+The model calls `save` to create, remove, modify or rename files. rig opens the
+patch in a pager, and after you leave the pager you choose what to do:
 
 - `y` applies it, and rig exits.
 - `s` saves it to `.patches/<date>-<hash>.patchfile` (UTC date) without touching
   your files, and rig exits.
+- `v` opens the patch in the pager again, then returns to this prompt.
 - `N` (the default) rejects it, with an optional message to the model.
+
+The pager defaults to `less -FRXK --mouse`. Override it with `--pager`,
+`RIG_PAGER` or the config file's `pager` key, in that priority order. The command
+runs through `sh -c` and receives the terminal-sanitized patch on stdin. Its
+output goes to stderr, keeping stdout available for responses and redirected
+patches. If the pager cannot run or exits unsuccessfully, rig prints the patch
+directly instead.
 
 Each edit replaces exact text. It must match once unless its optional `occurrence`
 selects a 1-based match. Edits apply in order. No-op edits, unchanged
@@ -249,8 +261,8 @@ Add `.patches/` to your project's `.gitignore`.
 - API redirects are not followed either.
 - `save` refuses to write inside `.git`.
 - A config file can replace the system and unattended prompts, show hidden files
-  with `!` entries and raise limits, so check one you didn't write before passing it to
-  `--config`.
+  with `!` entries, raise limits and set the pager command that rig runs through
+  `sh -c`, so check one you didn't write before passing it to `--config`.
 - This is not an OS-level sandbox.
 
 ## Limits
