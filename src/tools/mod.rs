@@ -167,6 +167,31 @@ impl Call {
             Self::Save(call) => call.run(env),
         }
     }
+
+    fn error_description(&self, error: &anyhow::Error, root: &Path, hidden: &Hidden) -> String {
+        match self {
+            Self::Search(call) => {
+                explained(&format!("The search in {:?} failed", call.path), error)
+            }
+            Self::ListTree(call) => explained(
+                &format!("The directory listing for {:?} failed", call.path),
+                error,
+            ),
+            Self::Read(call) => call.error_description(error, root, hidden),
+            Self::GetUrl(call) => call.error_description(error),
+            Self::Ask(_) => explained("The question call could not be completed", error),
+            Self::Save(_) => explained("The save could not be completed", error),
+        }
+    }
+}
+
+fn summary_for(tool: &Tool, call: &Call) -> String {
+    let detail = call.summary();
+    if detail.is_empty() {
+        tool.name.into()
+    } else {
+        format!("{} {detail}", tool.name)
+    }
 }
 
 /// A call to a known tool with valid arguments.
@@ -201,7 +226,13 @@ impl Parsed {
     }
 
     pub fn summary(&self) -> String {
-        format!("{} {}", self.tool.name, self.call.summary())
+        summary_for(self.tool, &self.call)
+    }
+
+    /// A concise explanation for the user. The unmodified error still goes to
+    /// the model, so this can clarify hidden paths without disclosing them.
+    pub fn error_description(&self, error: &anyhow::Error, root: &Path, hidden: &Hidden) -> String {
+        self.call.error_description(error, root, hidden)
     }
 
     pub fn questions(&self) -> &[String] {
@@ -211,6 +242,60 @@ impl Parsed {
     pub fn run(&self, env: &mut Env) -> Result<Reply> {
         self.call.run(env)
     }
+}
+
+/// Summarize even a malformed call without dumping its full arguments. Valid
+/// calls use exactly the same line as the permission lists.
+pub fn summary(name: &str, arguments: &str) -> String {
+    let label = if name.is_empty() {
+        "<missing tool name>"
+    } else {
+        name
+    };
+    let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+        return label.into();
+    };
+    let call = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|args| Call::parse(tool, args).ok());
+    match call {
+        Some(call) => summary_for(tool, &call),
+        // A save can contain an entire patch, so its name is the useful line.
+        None if name == "save" => label.into(),
+        None => format!("{label} [invalid arguments]"),
+    }
+}
+
+/// Explain calls rejected before a `Parsed` value could be built.
+pub fn parse_error_description(name: &str, error: &anyhow::Error) -> String {
+    let detail = error_detail(error);
+    if name == "save" {
+        let mut out = "The LLM submitted a save that could not be parsed.".to_string();
+        if !detail.is_empty() {
+            out.push_str(&format!(" Parser detail: {}", punctuate(detail)));
+        }
+        out.push_str(" Check that the arguments are valid JSON and match the save schema.");
+        return out;
+    }
+    if !TOOLS.iter().any(|tool| tool.name == name) {
+        let label = if name.is_empty() {
+            "<missing tool name>"
+        } else {
+            name
+        };
+        return format!(
+            "{} Choose a tool offered in the current mode.",
+            punctuate(format!(
+                "The LLM requested the unknown or unavailable tool '{label}': {detail}"
+            ))
+        );
+    }
+    format!(
+        "{} Check the tool schema and correct the arguments.",
+        punctuate(format!(
+            "The LLM submitted invalid arguments for '{name}': {detail}"
+        ))
+    )
 }
 
 /// The tools offered to the model. No one can be asked in unattended mode.
@@ -256,10 +341,6 @@ fn string_type() -> Value {
     json!({"type": "string"})
 }
 
-fn count_type() -> Value {
-    json!({"type": "integer", "minimum": 0})
-}
-
 fn dot() -> String {
     ".".into()
 }
@@ -276,15 +357,62 @@ fn cap(mut s: String, max: usize) -> String {
     s
 }
 
+fn error_detail(error: &anyhow::Error) -> String {
+    format!("{error:#}").trim().to_string()
+}
+
+fn punctuate(mut text: String) -> String {
+    if !matches!(text.chars().last(), Some('.' | '!' | '?')) {
+        text.push('.');
+    }
+    text
+}
+
+fn explained(prefix: &str, error: &anyhow::Error) -> String {
+    let detail = error_detail(error);
+    if detail.is_empty() {
+        punctuate(prefix.into())
+    } else {
+        punctuate(format!("{prefix}: {detail}"))
+    }
+}
+
+fn io_error(error: &anyhow::Error) -> Option<&io::Error> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+}
+
 // ---------------------------------------------------------------------------
 // search
 // ---------------------------------------------------------------------------
 
 fn search_schema() -> Schema {
-    let (s, n) = (string_type(), count_type());
     (
-        "Regex search of files, respecting .gitignore",
-        json!({"pattern": s, "path": s, "before": n, "after": n}),
+        "Search project files with a regular expression and return matching lines with \
+         their paths and line numbers. The optional path is a project-relative file or \
+         directory (default `.`); before and after add context lines around each match. \
+         Respects .gitignore and skips hidden files.",
+        json!({
+            "pattern": {
+                "type": "string",
+                "description": "Regular expression to match against each line"
+            },
+            "path": {
+                "type": "string",
+                "description": "Optional project-relative file or directory to search; defaults to `.`"
+            },
+            "before": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of context lines before each match; defaults to 0"
+            },
+            "after": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of context lines after each match; defaults to 0"
+            }
+        }),
         &["pattern"],
     )
 }
@@ -392,8 +520,13 @@ impl Search {
 
 fn list_tree_schema() -> Schema {
     (
-        "List files, respecting .gitignore",
-        json!({"path": string_type()}),
+        "Recursively list project files and directories, respecting .gitignore and \
+         hidden-file rules. The optional path is a project-relative file or directory \
+         (default `.`); directory entries in the result end with `/`.",
+        json!({"path": {
+            "type": "string",
+            "description": "Optional project-relative file or directory to list; defaults to `.`"
+        }}),
         &[],
     )
 }
@@ -446,10 +579,27 @@ impl ListTree {
 // ---------------------------------------------------------------------------
 
 fn read_schema() -> Schema {
-    let (s, n) = (string_type(), count_type());
     (
-        "Read a file with line numbers; start/end are 1-based, inclusive",
-        json!({"path": s, "start": n, "end": n}),
+        "Read a UTF-8 text file and return its contents with line numbers. The path must \
+         be project-relative. start and end are optional 1-based, inclusive line numbers; \
+         start defaults to 1 and end defaults to the last line. Output is capped, so \
+         request later ranges explicitly when needed.",
+        json!({
+            "path": {
+                "type": "string",
+                "description": "Project-relative path of the UTF-8 text file to read"
+            },
+            "start": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "First line to return, using 1-based numbering; defaults to 1"
+            },
+            "end": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Last line to return, inclusive; defaults to the last line"
+            }
+        }),
         &["path"],
     )
 }
@@ -474,6 +624,62 @@ impl ReadFile {
             s += &format!(" lines {}-{end}", self.start.unwrap_or(1));
         }
         s
+    }
+
+    fn error_description(&self, error: &anyhow::Error, root: &Path, hidden: &Hidden) -> String {
+        // `resolve` deliberately makes hidden paths look absent to the model.
+        // The local user can be told which of those cases actually occurred.
+        if matches!(locate(root, hidden, &self.path), Ok(None)) {
+            return format!(
+                "The file at '{}' returned ENOENT because it is hidden.",
+                self.path
+            );
+        }
+        if let Some(io) = io_error(error) {
+            match io.raw_os_error() {
+                Some(2) => {
+                    return format!(
+                        "The file at '{}' returned ENOENT because it does not exist.",
+                        self.path
+                    )
+                }
+                Some(13) => {
+                    return format!(
+                        "The file at '{}' returned EACCES because access was denied. \
+                         Check its permissions.",
+                        self.path
+                    )
+                }
+                Some(1) => {
+                    return format!(
+                        "The file at '{}' returned EPERM because the operation was not permitted.",
+                        self.path
+                    )
+                }
+                Some(20) => {
+                    return format!(
+                        "The file at '{}' returned ENOTDIR because a path component is not a directory.",
+                        self.path
+                    )
+                }
+                _ => {
+                    return format!(
+                        "{} Check that it is an accessible UTF-8 text file.",
+                        punctuate(format!(
+                            "The file at '{}' could not be read: {io}",
+                            self.path
+                        ))
+                    )
+                }
+            }
+        }
+        format!(
+            "{} Check the path, file type, UTF-8 contents, and read_file_bytes limit.",
+            explained(
+                &format!("The file at '{}' could not be read", self.path),
+                error
+            )
+        )
     }
 
     fn run(&self, env: &mut Env) -> Result<Reply> {
@@ -524,7 +730,16 @@ impl ReadFile {
 // ---------------------------------------------------------------------------
 
 fn get_url_schema() -> Schema {
-    ("HTTP GET a URL", json!({"url": string_type()}), &["url"])
+    (
+        "Fetch the body of an absolute http:// or https:// URL with HTTP GET. Redirects \
+         are not followed; a redirect response returns its target instead. Use this for \
+         external content that is not available in the project files.",
+        json!({"url": {
+            "type": "string",
+            "description": "Absolute URL to fetch, including its http:// or https:// scheme"
+        }}),
+        &["url"],
+    )
 }
 
 #[derive(Deserialize)]
@@ -557,6 +772,53 @@ impl GetUrl {
         format!("{:?}{warning}", self.url)
     }
 
+    fn error_description(&self, error: &anyhow::Error) -> String {
+        if let Some(http) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ureq::Error>())
+        {
+            return match http {
+                ureq::Error::StatusCode(code) => format!(
+                    "The URL was reached, but the HTTP server returned {}.",
+                    net::status(*code)
+                ),
+                ureq::Error::Timeout(_) => format!(
+                    "The request to '{}' timed out. Check the URL and network, or increase \
+                     url_timeout_secs if the server is slow.",
+                    self.url
+                ),
+                ureq::Error::HostNotFound => format!(
+                    "The host in '{}' could not be resolved. Check the hostname and DNS.",
+                    self.url
+                ),
+                ureq::Error::BadUri(detail) => {
+                    punctuate(format!("The URL '{}' is invalid: {detail}", self.url))
+                }
+                ureq::Error::ConnectionFailed => format!(
+                    "The connection to '{}' failed. Check the URL, port, and network.",
+                    self.url
+                ),
+                ureq::Error::Io(io) => punctuate(format!(
+                    "The URL '{}' could not be fetched because of a network I/O error: {io}",
+                    self.url
+                )),
+                _ => explained(
+                    &format!("The URL '{}' could not be fetched", self.url),
+                    error,
+                ),
+            };
+        }
+        if let Some(io) = io_error(error) {
+            return punctuate(format!(
+                "The URL was reached, but its response body could not be read: {io}"
+            ));
+        }
+        explained(
+            &format!("The URL '{}' could not be fetched", self.url),
+            error,
+        )
+    }
+
     fn run(&self, env: &mut Env) -> Result<Reply> {
         let limits = env.limits;
         // No redirects: the user approved this URL, not wherever it points.
@@ -584,8 +846,14 @@ impl GetUrl {
 
 fn ask_schema() -> Schema {
     (
-        "Ask the user questions and get their answers. Put every open question in one call",
-        json!({"questions": {"type": "array", "items": string_type()}}),
+        "Ask the user every currently unresolved question in one call and receive answers \
+         in the same order. Use this only when user input is needed; questions must be a \
+         nonempty array of self-contained strings and must not repeat answered questions.",
+        json!({"questions": {
+            "type": "array",
+            "items": string_type(),
+            "description": "All open questions; each answer corresponds to the question at the same index"
+        }}),
         &["questions"],
     )
 }
@@ -710,6 +978,47 @@ mod tests {
             "[no lines in that range; the file has 3]"
         );
         assert_eq!(run("list_tree", json!({"path": "f"})), "f\n");
+    }
+
+    #[test]
+    fn failures_explain_paths_http_statuses_and_save_parsing() {
+        let (_tmp, root) = project(&[]);
+        let (hidden, limits) = (Hidden::default(), Limits::default());
+        let missing = Parsed::new("read", r#"{"path":"missing"}"#, false, &limits).unwrap();
+        let io = anyhow::Error::new(io::Error::from_raw_os_error(2));
+        assert_eq!(
+            missing.error_description(&io, &root, &hidden),
+            "The file at 'missing' returned ENOENT because it does not exist."
+        );
+        let private = Parsed::new("read", r#"{"path":".env"}"#, false, &limits).unwrap();
+        assert_eq!(
+            private.error_description(&io, &root, &hidden),
+            "The file at '.env' returned ENOENT because it is hidden."
+        );
+
+        let url = Parsed::new(
+            "get_url",
+            r#"{"url":"https://example.com/missing"}"#,
+            false,
+            &limits,
+        )
+        .unwrap();
+        let http = anyhow::Error::new(ureq::Error::StatusCode(404));
+        assert_eq!(
+            url.error_description(&http, &root, &hidden),
+            "The URL was reached, but the HTTP server returned 404 (Not Found)."
+        );
+
+        let save = Parsed::new("save", "{", false, &limits)
+            .err()
+            .expect("malformed save was accepted");
+        let description = parse_error_description("save", &save);
+        assert!(
+            description.starts_with("The LLM submitted a save that could not be parsed."),
+            "{description}"
+        );
+        assert!(description.contains("save schema"));
+        assert_eq!(summary("save", "{"), "save");
     }
 
     #[test]

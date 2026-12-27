@@ -1,6 +1,6 @@
 //! The save tool: plan the changes, render them as a patch, then apply or store it.
 
-use super::{string_type, Env, Reply, Schema};
+use super::{Env, Reply, Schema};
 use crate::{
     content_hash,
     paths::{locate, resolve, Hidden},
@@ -21,35 +21,66 @@ use std::{
 };
 
 pub(super) fn schema() -> Schema {
-    let s = string_type();
+    let text = |description: &str| json!({"type": "string", "description": description});
     let object = |props: Value, req: &[&str]| {
         json!({"type": "object", "properties": props, "required": req,
             "additionalProperties": false})
     };
     let kind = |name: &str| json!({"type": "string", "enum": [name]});
-    let edit = object(json!({"old": s, "new": s}), &["old", "new"]);
+    let edit = object(
+        json!({
+            "old": text("Nonempty exact text to replace; it must match exactly once when this edit is applied"),
+            "new": text("Complete replacement for old; may be empty to delete the matched text")
+        }),
+        &["old", "new"],
+    );
     let change = json!({"anyOf": [
         object(
-            json!({"type": kind("create"), "path": s, "content": s}),
+            json!({
+                "type": kind("create"),
+                "path": text("Project-relative path for a new file; it must not already exist"),
+                "content": text("Complete UTF-8 text content of the new file")
+            }),
             &["type", "path", "content"]
         ),
-        object(json!({"type": kind("remove"), "path": s}), &["type", "path"]),
         object(
-            json!({"type": kind("modify"), "path": s,
-                "rename": {"type": "string", "description": "New path, to move the file"},
-                "edits": {"type": "array", "items": edit}}),
+            json!({
+                "type": kind("remove"),
+                "path": text("Project-relative path of an existing file to delete")
+            }),
+            &["type", "path"]
+        ),
+        object(
+            json!({
+                "type": kind("modify"),
+                "path": text("Project-relative path of an existing UTF-8 text file to change"),
+                "rename": text("Optional new project-relative path; it must not already exist and may be combined with edits"),
+                "edits": {
+                    "type": "array",
+                    "items": edit,
+                    "description": "Ordered exact string replacements; omit for a rename-only modification"
+                }
+            }),
             &["type", "path"]
         ),
     ]});
     (
-        "Save changes as a patchfile in .patches/ and ask the user to apply it. \
-         Applying, saving or printing the patch ends the program, so include \
-         every change in one call and say anything the user needs to know before it. \
-         Use one change per file: create a new file, remove a file, or modify one \
-         with edits, a rename or both. Edits apply in order, and each old must \
-         match exactly once",
-        json!({"subject": {"type": "string", "description": "Describes the changes being made"},
-            "changes": {"type": "array", "items": change}}),
+        "Propose all requested file changes as one patch for review. Include every change \
+         in this call, with one create, remove, or modify entry per affected file. For \
+         modify, edits are applied in order to the current file text; each nonempty old \
+         must match exactly once after preceding edits, and new replaces that match. A \
+         modification must include edits, a rename, or both and must produce a change. \
+         Applying, saving, or printing the patch ends the session, so explain assumptions \
+         and anything the user needs to know before calling. Rejection does not end the \
+         session and allows a corrected proposal.",
+        json!({
+            "subject": text("Short summary of the complete patch"),
+            "changes": {
+                "type": "array",
+                "items": change,
+                "description": "Nonempty list of all file changes, with at most one entry per affected file"
+            }
+        }),
         &["subject", "changes"],
     )
 }

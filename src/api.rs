@@ -65,7 +65,10 @@ fn status_failure(code: u16, body: &str, error_chars: usize) -> Option<Failure> 
         })
     } else if code >= 300 {
         Some(Failure {
-            message: format!("HTTP {code}: redirects are not followed; check the base URL"),
+            message: format!(
+                "The API server returned HTTP {}; redirects are not followed. Check the base URL.",
+                net::status(code)
+            ),
             transient: false,
         })
     } else {
@@ -75,7 +78,10 @@ fn status_failure(code: u16, body: &str, error_chars: usize) -> Option<Failure> 
 
 fn size_failure(actual: usize, max_bytes: usize) -> Option<Failure> {
     (actual > max_bytes).then(|| Failure {
-        message: format!("the response is over {max_bytes} bytes"),
+        message: format!(
+            "The API response exceeded the configured response_bytes limit of {max_bytes} bytes. \
+             Increase the limit or use a provider that returns smaller responses."
+        ),
         transient: false,
     })
 }
@@ -153,14 +159,15 @@ impl Api {
         let (started, bytes) = retry(self.unattended, user, || {
             if self.verbose {
                 self.show_request(&url, &body).map_err(|e| Failure {
-                    message: e.to_string(),
+                    message: format!("The API request could not be prepared for display: {e}"),
                     transient: false,
                 })?;
             }
             let started = Instant::now();
             self.send(&url, &body).map(|bytes| (started, bytes))
         })?;
-        let res: Value = serde_json::from_slice(&bytes).context("no valid JSON from the server")?;
+        let res: Value = serde_json::from_slice(&bytes)
+            .context("The API server returned a response that was not valid JSON")?;
         ui::metadata(&res["usage"], round, started.elapsed(), &mut self.tokens);
         if res["choices"][0]["finish_reason"].as_str() == Some("length") {
             ui::warning("the model response was truncated at its output limit");
@@ -168,7 +175,10 @@ impl Api {
         let msg = &res["choices"][0]["message"];
         if !msg.is_object() {
             let shown: String = res.to_string().chars().take(self.error_chars).collect();
-            return Err(anyhow!("unexpected response: {shown}"));
+            return Err(anyhow!(
+                "The API response did not contain an object at choices[0].message. \
+                 Response (truncated): {shown}"
+            ));
         }
         Ok(msg.clone())
     }
@@ -192,9 +202,20 @@ impl Api {
         // Count each attempt, even if the connection or response later fails.
         self.traffic.add_sent(body.len());
         let base = self.base.clone();
-        let failed = move |e: ureq::Error| Failure {
-            message: format!("request to {base} failed: {e}"),
-            transient: timed_out(&e),
+        let failed = move |e: ureq::Error| {
+            let transient = timed_out(&e);
+            let message = if transient {
+                format!(
+                    "The API request to {base} timed out: {e}. Check the connection or increase \
+                     the configured timeouts."
+                )
+            } else {
+                format!(
+                    "The API request to {base} failed before a complete response was received: {e}. \
+                     Check the base URL, network connection, and TLS configuration."
+                )
+            };
+            Failure { message, transient }
         };
         let mut request = self.agent.post(url).header("content-type", CONTENT_TYPE);
         if !self.key.is_empty() {

@@ -33,6 +33,17 @@ impl Traffic {
     }
 }
 
+/// Format an HTTP status with its standard reason when it has one.
+pub fn status(code: u16) -> String {
+    let reason = ureq::http::StatusCode::from_u16(code)
+        .ok()
+        .and_then(|status| status.canonical_reason());
+    match reason {
+        Some(reason) => format!("{code} ({reason})"),
+        None => code.to_string(),
+    }
+}
+
 /// Build an agent that ignores proxy environment variables and never redirects.
 pub fn agent(timeouts: Timeouts, status_as_error: bool) -> Agent {
     Agent::config_builder()
@@ -154,6 +165,13 @@ mod tests {
         assert!(is_loopback("http://LOCALHOST:11434/v1"));
         assert!(!is_loopback("http://192.168.1.1"));
         assert!(!is_loopback("http://localhost.example.com"));
+    }
+
+    #[test]
+    fn statuses_include_standard_reasons() {
+        assert_eq!(status(404), "404 (Not Found)");
+        assert_eq!(status(503), "503 (Service Unavailable)");
+        assert_eq!(status(999), "999");
     }
 
     #[test]

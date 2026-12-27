@@ -1,6 +1,9 @@
 //! Everything shown to the user, and everything asked of them.
 
-use crate::{config::Config, net::Traffic};
+use crate::{
+    config::Config,
+    net::{self, Traffic},
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -160,6 +163,37 @@ pub fn group(items: &[String], one: &str, many: &str) {
     eprintln!("\n{} {what}:", items.len());
     for (n, item) in items.iter().enumerate() {
         eprintln!("  {}. {item}", n + 1);
+    }
+}
+
+/// Format failed calls like the permission groups, with explanations indented
+/// beneath the original call summaries.
+fn tool_failure_text(failures: &[(String, String)]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+    let label = if failures.len() == 1 {
+        "tool call"
+    } else {
+        "tool calls"
+    };
+    let mut lines = vec![format!("{} {label} failed:", failures.len())];
+    for (n, (call, description)) in failures.iter().enumerate() {
+        let call = clean(call).replace('\n', " ");
+        lines.push(format!("  {}. {call}", n + 1));
+        lines.extend(
+            clean(description)
+                .lines()
+                .map(|line| format!("     {line}")),
+        );
+    }
+    lines.join("\n")
+}
+
+/// Report all failures after the step's calls have finished.
+pub fn tool_failures(failures: &[(String, String)]) {
+    if !failures.is_empty() {
+        eprintln!("\n{}", tool_failure_text(failures));
     }
 }
 
@@ -405,21 +439,70 @@ pub fn api_error(code: u16, body: &str, max_chars: usize) -> String {
         .as_str()
         .or(json["error"].as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| body.trim().chars().take(max_chars).collect());
-    let hint = match code {
-        401 | 403 => "\nhint: check the API key",
-        408 => "\nhint: the request timed out; try again",
-        404 => "\nhint: check the base URL and model name",
-        429 => "\nhint: rate limited or out of credit; try again later",
-        500.. => "\nhint: the provider failed; try again",
-        _ => "",
+        .unwrap_or_else(|| body.to_string());
+    let detail: String = detail.trim().chars().take(max_chars).collect();
+    let action = match code {
+        401 | 403 => "Check the API key and its access to the requested model.",
+        408 => "The request timed out; retrying may help.",
+        404 => "Check the base URL and model name.",
+        429 => "The request was rate limited or the account may be out of credit; try again later.",
+        500.. => "The provider failed to process the request; retrying may help.",
+        _ => "Check the request and provider configuration.",
     };
-    format!("HTTP {code}: {detail}{hint}")
+    let mut message = format!(
+        "The API server was reached, but it returned HTTP {}. {action}",
+        net::status(code)
+    );
+    if !detail.is_empty() {
+        message.push_str(&format!(" Server response: {detail}"));
+    }
+    message
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_failures_form_an_indented_group() {
+        let failures = vec![
+            (
+                "read \"missing\"".into(),
+                "The file at 'missing' returned ENOENT because it does not exist.".into(),
+            ),
+            (
+                "get_url \"https://example.com/missing\"".into(),
+                "The URL was reached, but the HTTP server returned 404 (Not Found).\nCheck the URL."
+                    .into(),
+            ),
+        ];
+        assert_eq!(
+            tool_failure_text(&failures),
+            concat!(
+                "2 tool calls failed:\n",
+                "  1. read \"missing\"\n",
+                "     The file at 'missing' returned ENOENT because it does not exist.\n",
+                "  2. get_url \"https://example.com/missing\"\n",
+                "     The URL was reached, but the HTTP server returned 404 (Not Found).\n",
+                "     Check the URL."
+            )
+        );
+        assert!(tool_failure_text(&failures[..1]).starts_with("1 tool call failed:"));
+        assert!(tool_failure_text(&[]).is_empty());
+    }
+
+    #[test]
+    fn api_errors_explain_the_status_and_next_step() {
+        let body = r#"{"error":{"message":"model missing"}}"#;
+        assert_eq!(
+            api_error(404, body, 500),
+            "The API server was reached, but it returned HTTP 404 (Not Found). \
+             Check the base URL and model name. Server response: model missing"
+        );
+        let auth = api_error(401, "", 500);
+        assert!(auth.contains("401 (Unauthorized)"));
+        assert!(auth.contains("Check the API key"));
+    }
 
     #[test]
     fn answers_can_be_changed() {

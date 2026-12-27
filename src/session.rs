@@ -25,6 +25,12 @@ pub struct SessionTotals {
     pub patch: Option<ui::PatchTotals>,
 }
 
+struct ToolFailure {
+    line: String,
+    description: String,
+    error: anyhow::Error,
+}
+
 pub struct Session {
     config: Config,
     root: PathBuf,
@@ -170,39 +176,72 @@ impl Session {
         };
 
         let mut results = Vec::new();
+        let mut failures = Vec::new();
         for (index, (call, parsed)) in calls.iter().zip(parsed).enumerate() {
-            let out = parsed.and_then(|parsed| {
-                let allowed = parsed.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
-                if allowed {
-                    parsed.run(&mut env)
-                } else if unattended {
-                    Ok(("Permission denied in unattended mode.".into(), false))
-                } else {
-                    Ok(("Permission denied by user.".into(), false))
+            let out = match parsed {
+                Ok(parsed) => {
+                    let allowed =
+                        parsed.tool.gate == Gate::Free || decisions.next().unwrap_or(false);
+                    if allowed {
+                        let line = parsed.summary();
+                        match parsed.run(&mut env) {
+                            Ok(reply) => Ok(reply),
+                            Err(error) => {
+                                let description =
+                                    parsed.error_description(&error, env.root, env.hidden);
+                                Err(ToolFailure {
+                                    line,
+                                    description,
+                                    error,
+                                })
+                            }
+                        }
+                    } else if unattended {
+                        Ok(("Permission denied in unattended mode.".into(), false))
+                    } else {
+                        Ok(("Permission denied by user.".into(), false))
+                    }
                 }
-            });
-            let (out, done) = out.unwrap_or_else(|e| {
-                let field = |value: Option<&Value>| match value {
-                    Some(Value::String(s)) => format!("{s:?}"),
-                    Some(value) => value.to_string(),
-                    None => "<missing>".into(),
-                };
-                let detail = format!(
-                    "{e:#}\n  call {}/{}; id: {}; name: {}\n  raw arguments: {}",
-                    index + 1,
-                    calls.len(),
-                    field(call.get("id")),
-                    field(call.pointer("/function/name")),
-                    field(call.pointer("/function/arguments")),
-                );
-                ui::error(&format!("tool failed: {detail}"));
-                (format!("error: {detail}"), false)
-            });
+                Err(error) => {
+                    let name = call["function"]["name"].as_str().unwrap_or("");
+                    let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+                    let line = tools::summary(name, arguments);
+                    let description = tools::parse_error_description(name, &error);
+                    Err(ToolFailure {
+                        line,
+                        description,
+                        error,
+                    })
+                }
+            };
+            let (out, done) = match out {
+                Ok(reply) => reply,
+                Err(failure) => {
+                    let field = |value: Option<&Value>| match value {
+                        Some(Value::String(s)) => format!("{s:?}"),
+                        Some(value) => value.to_string(),
+                        None => "<missing>".into(),
+                    };
+                    let detail = format!(
+                        "{:#}\n  call {}/{}; id: {}; name: {}\n  raw arguments: {}",
+                        failure.error,
+                        index + 1,
+                        calls.len(),
+                        field(call.get("id")),
+                        field(call.pointer("/function/name")),
+                        field(call.pointer("/function/arguments")),
+                    );
+                    failures.push((failure.line, failure.description));
+                    (format!("error: {detail}"), false)
+                }
+            };
             if done {
+                ui::tool_failures(&failures);
                 return Outcome::Done;
             }
             results.push(json!({"role": "tool", "tool_call_id": call["id"], "content": out}));
         }
+        ui::tool_failures(&failures);
         Outcome::Continue(results)
     }
 }
