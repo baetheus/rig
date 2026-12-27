@@ -324,8 +324,10 @@ fn footer_text(
 ) -> String {
     let label = if steps == 1 { "step" } else { "steps" };
     let mut out = format!(
-        "Session totals: {steps} {label} in {} | tokens: {} in, {} out, {} cached | \
-         API bodies: {} sent, {} received | tool bodies: {} sent, {} received",
+        "Session took {} for {steps} {label}\n\
+         Tokens Used: {} in, {} out, {} cached\n\
+         API Data: {} out, {} in\n\
+         Tool Data: {} out, {} in",
         format_duration(elapsed),
         tokens.input,
         tokens.output,
@@ -337,7 +339,7 @@ fn footer_text(
     );
     if let Some(patch) = patch {
         out.push_str(&format!(
-            "\nPatch totals: {} lines added, {} removed | files: {} added, {} changed, {} removed",
+            "\nPatched Lines: {} added, {} removed\nPatched Files: {} added, {} changed, {} removed",
             patch.lines_added,
             patch.lines_removed,
             patch.files_added,
@@ -587,9 +589,12 @@ mod tests {
         };
         assert_eq!(
             footer_text(Duration::from_secs(65), 2, tokens, api, tools, Some(patch),),
-            "Session totals: 2 steps in 1m5s | tokens: 50 in, 15 out, 8 cached | \
-             API bodies: 1.5 KiB sent, 2.0 KiB received | tool bodies: 0 B sent, 3.0 KiB received\n\
-             Patch totals: 4 lines added, 2 removed | files: 1 added, 2 changed, 0 removed"
+            "Session took 1m5s for 2 steps\n\
+             Tokens Used: 50 in, 15 out, 8 cached\n\
+             API Data: 1.5 KiB out, 2.0 KiB in\n\
+             Tool Data: 0 B out, 3.0 KiB in\n\
+             Patched Lines: 4 added, 2 removed\n\
+             Patched Files: 1 added, 2 changed, 0 removed"
         );
         assert!(footer_text(
             Duration::ZERO,
@@ -599,7 +604,7 @@ mod tests {
             Traffic::default(),
             None,
         )
-        .starts_with("Session totals: 1 step in 0s"));
+        .starts_with("Session took 0s for 1 step"));
     }
 
     #[test]
